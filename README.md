@@ -1,4 +1,4 @@
-# Switc RAM Search for Noexes
+# Switch RAM Search (Noexes / Emu)
 ![Github latest downloads](https://img.shields.io/github/downloads/Ruimusume/SwitchRAM-Search/total.svg)<br>
 
 用 Python + tkinter 写的 Windows 客户端，通过 **[Noexes](https://github.com/tomvita/Noexes)** 的 TCP 端口直连 Switch；<br>
