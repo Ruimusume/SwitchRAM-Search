@@ -1329,6 +1329,9 @@ class GdbNx(object):
         """停下来时读全部寄存器（aarch64 的 g 包：34×8 字节 + cpsr）。"""
         r = self._quiet_command("g", timeout=2.0)
         if not r or not GDB_HEX_RE.match(r) or len(r) < 34 * 16:
+            self._drain_packets(0.1)          # 可能混了 T 包，重试一次
+            r = self._quiet_command("g", timeout=2.0)
+        if not r or not GDB_HEX_RE.match(r) or len(r) < 34 * 16:
             return {}
         b = bytes.fromhex(r)
         out = {}
@@ -1362,24 +1365,86 @@ class GdbNx(object):
         self._watch_thread.start()
         return True
 
+    # ---------- 断点 / 运行到（Code 页用）
+    def dbg_continue(self):
+        self._send("c")
+        self.running = True
+
+    def dbg_stop(self):
+        with self.lock:
+            self.sock.sendall(b"\x03")
+            self._read_packet_timeout(0.5)
+        self.running = False
+
+    def dbg_break(self, addr, on=True):
+        """Z0 断点：装/拆。返回是否成功。"""
+        self.dbg_stop()
+        self._drain_packets(0.12)          # 先吃掉残留包，不然 Z0 的回复会错位
+        op = "Z0" if on else "z0"
+        r = ""
+        try:
+            for _ in range(3):             # 回复里要是混了 T 包，继续读
+                r = self._quiet_command("%s,%x,4" % (op, addr))
+                if r and not r.startswith("T"):
+                    break
+        finally:
+            self.dbg_continue()
+        return r.startswith("OK")
+
+    def _drain_packets(self, timeout=0.12):
+        """把已经到达的残留包吃掉（最多几个）。"""
+        for _ in range(8):
+            if not self._read_packet_timeout(timeout):
+                return
+
+    def dbg_run_to(self, addr, timeout=8.0):
+        """跑到 addr：临时断点 + 继续 + 等停下。返回停下时的 PC（0 = 超时）。"""
+        self.dbg_stop()
+        self._drain_packets(0.12)
+        r = ""
+        for _ in range(3):
+            r = self._quiet_command("Z0,%x,4" % addr)
+            if r and not r.startswith("T"):
+                break
+        if not r.startswith("OK"):
+            self.dbg_continue()
+            raise NxError("模拟器不支持 Z0 断点（%r）" % r[:40])
+        self.dbg_continue()
+        pkt = self._read_packet_timeout(timeout)
+        self.dbg_stop()
+        self._quiet_command("z0,%x,4" % addr)
+        return (self._pc_of(pkt) or 0) if pkt.startswith("T") else 0
+
+    def regs_now(self):
+        """直接读寄存器（调用方负责先停下）。"""
+        return self._stop_regs()
+
     def _clear_stale_watch(self):
-        """上次异常退出时可能把观察点留在模拟器里（游戏一跑就停）——这里先清掉。"""
+        """上次异常退出可能把观察点 / 断点留在模拟器里（游戏一跑就停）——这里先清掉。"""
         c = getattr(self, "stale_watch", None)
-        if not c or not isinstance(c, dict) or not c.get("addr"):
+        brk = [a for a in (getattr(self, "stale_breaks", None) or []) if a]
+        if (not c or not isinstance(c, dict) or not c.get("addr")) and not brk:
             return
         try:
             with self.lock:
                 self.sock.sendall(b"\x03")
                 self._read_packet_timeout(0.3)
-                for size in (1, 2, 4, 8):
-                    for op in ("z2", "z3"):
-                        self._quiet_command("%s,%x,%d" % (op, c["addr"], size),
-                                            timeout=0.8)
+                for a in brk:                    # 断点：z0 会把调试器换进去的 brk 恢复成原指令
+                    self._quiet_command("z0,%x,4" % a, timeout=0.8)
+                if c and isinstance(c, dict) and c.get("addr"):
+                    for size in (1, 2, 4, 8):
+                        for op in ("z2", "z3"):
+                            self._quiet_command("%s,%x,%d" % (op, c["addr"], size),
+                                                timeout=0.8)
                 self._send("c")
-            self.diag.append("清掉了上次遗留的观察点 0x%X" % c["addr"])
+            if brk:
+                self.diag.append("清掉了上次遗留的 %d 个断点" % len(brk))
+            if c and c.get("addr"):
+                self.diag.append("清掉了上次遗留的观察点 0x%X" % c["addr"])
         except (OSError, NxError):
             pass
         self.stale_watch = None
+        self.stale_breaks = None
 
     def watch_stop(self):
         self._watch_stop.set()
@@ -1402,9 +1467,27 @@ class GdbNx(object):
 
     @staticmethod
     def _pc_of(pkt):
-        """从 stop 包里取 PC（T 包的 0x20 号寄存器）。"""
-        m = re.search(r"(?:^|;)20:([0-9A-Fa-f]+)", pkt or "")
-        return int(m.group(1), 16) if m else 0
+        """从 stop 包里取 PC（T 包的 0x20 号寄存器）。
+
+        eden 的格式是 `T0520:2803...;1f:...;thread:4e;`：信号后面直接接寄存器，
+        所以要先把前 3 个字符（T + 两位信号）去掉再按 `;` 分隔解析。
+        """
+        s = pkt or ""
+        if not s.startswith("T"):
+            return 0
+        body = s[3:]
+        for m in re.finditer(r"(?:^|;)([0-9A-Fa-f]{2}):([0-9A-Fa-f]+)", body):
+            if int(m.group(1), 16) != 0x20:
+                continue
+            h = m.group(2)
+            if len(h) % 2:
+                h += "0"
+            try:
+                raw = bytes.fromhex(h)          # T 包里是小端字节序，不是数值
+            except ValueError:
+                return 0
+            return int.from_bytes(raw[:8], "little")
+        return 0
 
     def _skip_to_step_done(self, timeout):
         """单步期间可能夹着别的线程的 watch 命中：把它们先存起来，直到拿到単步完成的 T。"""
@@ -3272,6 +3355,7 @@ class HookPlan(object):
         self.cave_rva = cave - main
         self.cave_end_rva = cave_end - main
         self.insn = insn
+        self.note = ""                     # 从哪里来的（例如 AOB 字节），写进模板注释
         self.branch = 0x14000000 | (((self.cave_rva - rva) >> 2) & 0x3FFFFFF)
 
     def original_line(self):
@@ -3287,6 +3371,12 @@ class HookPlan(object):
         return ".word 0x%08X   // %s" % (self.word, self.insn)
 
     def template(self, minimal=False):
+        lines = self._template(minimal)
+        if self.note:
+            lines = ["// 来自 AOB  %s" % self.note] + lines
+        return "\n".join(lines)
+
+    def _template(self, minimal):
         if minimal:
             if self.free is not None and self.free.free:
                 names = " ".join("x%d" % r for r in self.free.free)
@@ -3298,14 +3388,14 @@ class HookPlan(object):
                     % (names, flag,
                        "  （有分叉没追完）"
                        if self.free is not None and not self.free.complete else "")]
-            return "\n".join(head + [
+            return head + [
                 "",
                 "// 你的代码写在这里",
                 "",
                 self.original_line(),
                 "b code1+4",
-            ])
-        return "\n".join([
+            ]
+        return [
             "// M+%X  %s" % (self.rva, self.insn or ".word 0x%08X" % self.word),
             "// 下面是你自己的代码：可以改 x0..x7 / sp 以上的值，不能改 x8 以上",
             "// 写数例子：mov w8, #999 / str w8, [x19, #0x1234]",
@@ -3318,7 +3408,7 @@ class HookPlan(object):
             "",
             self.original_line(),
             "b code1+4",
-        ])
+        ]
 
     def assemble(self, script):
         # keystone 只吃 ASCII，中文注释先剔掉（显示用的模板不受影响）
@@ -3474,6 +3564,122 @@ class HookDialog(object):
         app.cheat_load()
         app.nb.select(app.t_cheat)
         self._status("✓ 已加入金手指（Cheats 页，第 %d 条）" % len(app.cheats))
+
+
+class PatchDialog(object):
+    """改一条指令（4 字节）：预览 / 写入 / 还原 / 加入金手指。"""
+
+    def __init__(self, app, addr, rva, word):
+        self.app, self.addr, self.rva, self.old = app, addr, rva, word
+        self.win = tk.Toplevel(app.root)
+        self.win.title("改指令 — M+%X" % rva)
+        self.win.geometry("620x340")
+        f = ttk.Frame(self.win, padding=10)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="原指令  %s  %08X" % (disasm_one(struct.pack("<I", word), addr), word),
+                  foreground="#6b7684").pack(anchor="w")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Label(row, text="新指令").pack(side="left")
+        self.text = ttk.Entry(row, width=40, font=MONO)
+        self.text.insert(0, disasm_one(struct.pack("<I", word), addr))
+        self.text.pack(side="left", padx=(4, 6))
+        self.text.bind("<Return>", lambda e: self.check())
+        ttk.Label(row, text="（不到 4 字节的部分会自动补 nop）").pack(side="left")
+        self.name = ttk.Entry(f, width=30)
+        nrow = ttk.Frame(f)
+        nrow.pack(fill="x", pady=(8, 0))
+        ttk.Label(nrow, text="金手指名").pack(side="left")
+        self.name.insert(0, "patch M+%X" % rva)
+        self.name.pack(side="left", padx=(4, 0))
+        self.out = tk.Text(f, height=6, font=MONO, bg="#f6f7f9", wrap="none")
+        self.out.pack(fill="both", expand=True, pady=(8, 0))
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar, text="检查", width=7, command=self.check).pack(side="left")
+        ttk.Button(bar, text="写入内存", width=9, command=self.write).pack(side="left", padx=6)
+        ttk.Button(bar, text="还原", width=7, command=self.revert).pack(side="left")
+        ttk.Button(bar, text="加入金手指", width=10, command=self.to_cheat).pack(side="left", padx=6)
+        ttk.Button(bar, text="关闭", width=7, command=self.win.destroy).pack(side="right")
+        self.status = ttk.Label(bar, text="", foreground="#6b7684")
+        self.status.pack(side="left", padx=8)
+        self.words = None
+        self.check()
+
+    def _status(self, text, bad=False):
+        self.status.config(text=text, foreground="#b00020" if bad else "#2b6b3a")
+
+    def check(self):
+        src = self.text.get().strip()
+        if not src:
+            self._status("先写一条指令", True)
+            return False
+        try:
+            enc, _n = _ks().asm(src, self.addr)
+        except Exception as e:                  # noqa: BLE001
+            self._status("汇编失败：%s" % e, True)
+            return False
+        code = bytes(enc or b"")
+        if not code:
+            self._status("汇编出来是空的", True)
+            return False
+        if len(code) > 4:
+            self._status("只能改一条 4 字节指令（这段是 %d 字节）" % len(code), True)
+            return False
+        pad = (4 - len(code)) // 4
+        code = (code + b"\x1F\x20\x03\xD5" * pad)[:4]      # 不到 4 字节就补 nop
+        self.words = struct.unpack("<I", code)[0]
+        self.out.delete("1.0", "end")
+        self.out.insert("1.0", "M+%X  %08X  %s\n（写入后会把原来那条 %08X 覆盖掉）"
+                              % (self.rva, self.words, src, self.old))
+        self._status("✓ 新指令 %08X" % self.words)
+        return True
+
+    def write(self):
+        if not self.check():
+            return
+        n = self.app.n
+        if not n:
+            self._status("先连接", True)
+            return
+        try:
+            old, err = n.read(self.addr, 4)
+            if err:
+                raise NxError("读不到原指令")
+            n.write(self.addr, struct.pack("<I", self.words))
+        except (NxError, OSError) as e:
+            self._status("写入失败：%s" % e, True)
+            return
+        self.app._hook_backup[(self.addr - self.rva, self.rva)] = old
+        self._status("✓ 已写入，回去试；不对就点「还原」")
+
+    def revert(self):
+        n = self.app.n
+        if not n:
+            self._status("先连接", True)
+            return
+        old = self.app._hook_backup.get((self.addr - self.rva, self.rva))
+        try:
+            n.write(self.addr, old or struct.pack("<I", self.old))
+        except (NxError, OSError) as e:
+            self._status("还原失败：%s" % e, True)
+            return
+        self._status("✓ 已还原")
+
+    def to_cheat(self):
+        if not self.check():
+            return
+        text = "\n".join(["[%s]" % (self.name.get().strip() or "patch"),
+                          hook_cheat_words(self.rva, self.old),
+                          hook_cheat_words(self.rva, self.words)])
+        app = self.app
+        app.cheats.append({"name": self.name.get().strip() or "patch",
+                           "lines": text.splitlines(), "on": False, "saved": None})
+        app.cheat_sel = len(app.cheats) - 1
+        app.cheat_render()
+        app.cheat_load()
+        app.nb.select(app.t_cheat)
+        self._status("✓ 已加入金手指（Cheats 页）")
 
 
 class TabHost(object):
@@ -4299,7 +4505,7 @@ class App(object):
                 return cave, r.addr + len(data)
         return 0, 0
 
-    def hook_dialog(self, addr):
+    def hook_dialog(self, addr, note=""):
         if not self.n:
             self.status.config(text="先连接")
             return
@@ -4328,6 +4534,7 @@ class App(object):
             messagebox.showerror("钩子", "main 的代码段里找不到空白区放 cave")
             return
         plan = HookPlan(main, rva, word, cave, cave_end, disasm_one(raw[:4], addr))
+        plan.note = note
         try:                       # 空闲寄存器分析（Breeze 的 free_regs）
             def read_word(rv):
                 d, err = self.n.read(main + rv, 4)
@@ -4426,8 +4633,9 @@ class App(object):
         self.c_info = ttk.Label(bar, text="", foreground="#6b7684")
         self.c_info.pack(side="left", padx=10)
 
-        wrap = ttk.Frame(f)
-        wrap.pack(fill="both", expand=True, pady=(8, 0))
+        body = ttk.PanedWindow(f, orient="horizontal")
+        body.pack(fill="both", expand=True, pady=(8, 0))
+        wrap = ttk.Frame(body)
         self.c_tree = ttk.Treeview(wrap, columns=("addr", "word", "insn", "ops"),
                                    show="headings", selectmode="browse",
                                    style="Grid.Treeview")
@@ -4440,17 +4648,66 @@ class App(object):
         self.c_tree.configure(yscrollcommand=sb.set)
         self.c_tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        body.add(wrap, weight=3)
+
+        # 右栏：寄存器 / 内存（Breeze Code 页的右侧那块）
+        right = ttk.Frame(body)
+        self.c_nb = ttk.Notebook(right)
+        self.c_nb.pack(fill="both", expand=True)
+        rf = ttk.Frame(self.c_nb)
+        self.c_nb.add(rf, text="寄存器")
+        rbar = ttk.Frame(rf)
+        rbar.pack(fill="x", pady=(2, 2))
+        self.c_reg_info = ttk.Label(rbar, text="停在断点上才读得到", foreground="#6b7684")
+        self.c_reg_info.pack(side="left")
+        ttk.Button(rbar, text="刷新", width=5,
+                   command=self.code_regs).pack(side="right")
+        self.c_regs = tk.Text(rf, font=MONO, wrap="none", bg="#fbfbfd", fg="#2b3440",
+                              borderwidth=0, highlightthickness=0)
+        self.c_regs.pack(fill="both", expand=True)
+        self.c_regs.insert("end", "用「运行到」或断点命中后，这里显示 x0~x30 / sp / pc")
+        self.c_regs.config(state="disabled")
+
+        mf = ttk.Frame(self.c_nb)
+        self.c_nb.add(mf, text="内存")
+        mbar = ttk.Frame(mf)
+        mbar.pack(fill="x", pady=(2, 2))
+        ttk.Label(mbar, text="地址").pack(side="left")
+        self.c_mem_addr = ttk.Entry(mbar, width=13)
+        self.c_mem_addr.pack(side="left", padx=3)
+        self.c_mem_addr.bind("<Return>", lambda e: self.code_mem())
+        ttk.Button(mbar, text="<", width=3,
+                   command=lambda: self.code_mem(-0x100)).pack(side="left")
+        ttk.Button(mbar, text=">", width=3,
+                   command=lambda: self.code_mem(0x100)).pack(side="left", padx=(2, 4))
+        ttk.Button(mbar, text="看 PC", width=6,
+                   command=lambda: self.code_mem(0, True)).pack(side="left")
+        self.c_mem = tk.Text(mf, font=MONO, wrap="none", bg="#fbfbfd", fg="#2b3440",
+                             borderwidth=0, highlightthickness=0)
+        self.c_mem.pack(fill="both", expand=True)
+        self.c_mem.config(state="disabled")
+        body.add(right, weight=2)
         self.c_tree.bind("<Double-1>", lambda e: self.code_hook())
 
         self.c_menu = tk.Menu(self.root, tearoff=0)
         self.c_menu.add_command(label="做 ASM 钩子（这条指令）…", command=self.code_hook)
+        self.c_menu.add_command(label="改这条指令（Patch）…", command=self.code_patch)
+        self.c_menu.add_command(label="谁调用了这个地址（Callers）…", command=self.code_callers)
+        self.c_menu.add_command(label="在代码里找字节（AOB）…", command=self.code_find)
+        self.c_menu.add_command(label="断点 / 取消断点（F9）", command=self.code_break)
+        self.c_menu.add_command(label="运行到这条（F4）", command=self.code_runto)
+        self.c_menu.add_command(label="去它指向的地方", command=self.code_follow)
         self.c_menu.add_separator()
         self.c_menu.add_command(label="复制地址", command=self.code_copy_addr)
         self.c_menu.add_command(label="复制指令", command=self.code_copy_insn)
         self.c_menu.add_command(label="在内存页查看", command=self.code_to_mem)
         self.c_tree.bind("<Button-3>", self.code_popup)
+        self.c_tree.bind("<F9>", lambda e: self.code_break())
+        self.c_tree.bind("<F4>", lambda e: self.code_runto())
+        self.c_tree.bind("<F5>", lambda e: self.code_continue())
         self._code_base = 0
         self._code_rows = {}
+        self.c_breaks = set()
 
     def code_goto(self):
         txt = self.c_addr.get().strip().replace("0x", "").replace("0X", "")
@@ -4479,6 +4736,12 @@ class App(object):
             cnt = int(self.c_count.get())
         except ValueError:
             cnt = 96
+        keep_sel = None
+        try:
+            cur = self.code_pick()
+            keep_sel = cur[0] if cur else None
+        except Exception:                    # noqa: BLE001
+            keep_sel = None
         self._code_base = addr
         data, err = self.n.read(addr, cnt * 4)
         if err or not data:
@@ -4494,13 +4757,20 @@ class App(object):
             if (w >> 26) == 5:
                 hint = "   ← 跳转"
             iid = self.c_tree.insert("", "end",
-                                     values=(self._m(a),
+                                     values=(("● " if a in getattr(self, "c_breaks", ())
+                                              else "") + self._m(a),
                                              "%08X" % w if len(raw) >= 4 else "",
                                              mnem, ops + hint))
             self._code_rows[iid] = a
         self.c_info.config(text="%s 起，%d 条指令" % (self._m(addr), len(self._code_rows)))
         kids = self.c_tree.get_children()
-        if kids:
+        if keep_sel is not None:            # 重画后保持选中，方便连续按 F9
+            for iid in kids:
+                if self._code_rows.get(iid) == keep_sel:
+                    self.c_tree.selection_set(iid)
+                    self.c_tree.see(iid)
+                    break
+        if kids and keep_sel is None:
             self.c_tree.see(kids[0])
 
     def code_page(self, delta):
@@ -4574,6 +4844,442 @@ class App(object):
         self._sync_watch_items()
         self.c_menu.tk_popup(ev.x_root, ev.y_root)
 
+    def code_regs(self, regs=None):
+        """刷新寄存器面板（停在断点上直接读；运行中就短暂暂停一下）。"""
+        if not self.n or not self._can_watch():
+            return
+        if regs is None and getattr(self.n, "running", True):
+            def job():
+                self.n.dbg_stop()
+                try:
+                    return self.n.regs_now()
+                finally:
+                    self.n.dbg_continue()
+            self.run(job, self._code_regs_fill, "读寄存器…",
+                     on_error=lambda m: self.c_reg_info.config(text=str(m)))
+            return
+        self._code_regs_fill(regs if regs is not None else self.n.regs_now())
+
+    def _code_regs_fill(self, regs):
+        self.c_regs.config(state="normal")
+        self.c_regs.delete("1.0", "end")
+        if not regs:
+            self.c_regs.insert("end", "没读到寄存器", "")
+        else:
+            for i in range(0, 31, 2):
+                a = regs.get("x%d" % i, 0)
+                b = regs.get("x%d" % (i + 1), 0)
+                self.c_regs.insert("end", "x%-2d %016X    x%-2d %016X\n" % (i, a, i + 1, b))
+            self.c_regs.insert("end", "\nsp   %016X    pc   %016X\n"
+                                      % (regs.get("sp", 0), regs.get("pc", 0)))
+            if "cpsr" in regs:
+                self.c_regs.insert("end", "cpsr %08X\n" % regs["cpsr"])
+        self.c_regs.config(state="disabled")
+        pc = (regs or {}).get("pc", 0)
+        self.c_reg_info.config(text=("停在 %s" % self._m(pc)) if pc else "（没停）")
+
+    def code_mem(self, delta=0, to_pc=False):
+        """右栏内存面板：给地址 / 翻页 / 看 PC。"""
+        if not self.n:
+            return
+        addr = 0
+        if to_pc:
+            if getattr(self.n, "running", True):
+                self.n.dbg_stop()
+                addr = self.n.regs_now().get("pc", 0)
+                self.n.dbg_continue()
+            else:
+                addr = self.n.regs_now().get("pc", 0)
+        else:
+            base = getattr(self, "_c_mem_base", 0)
+            txt = self.c_mem_addr.get().strip()
+            if txt:
+                base = self._addr_of(txt)
+            addr = max(0, base + delta)
+        if not addr:
+            return
+        self._c_mem_base = addr
+        self.c_mem_addr.delete(0, "end")
+        self.c_mem_addr.insert(0, "%X" % addr)
+        data, err = self.n.read(addr, 0x100)
+        self.c_mem.config(state="normal")
+        self.c_mem.delete("1.0", "end")
+        if err or not data:
+            self.c_mem.insert("end", "读不到 0x%X\n" % addr)
+        else:
+            for off in range(0, len(data), 16):
+                ch = data[off:off + 16]
+                h = " ".join("%02X" % b for b in ch)
+                a = "".join(chr(b) if 32 <= b < 127 else "." for b in ch)
+                self.c_mem.insert("end", "%s  %-47s |%s|\n" % (self._m(addr + off), h, a))
+        self.c_mem.config(state="disabled")
+
+    # ---- 断点命中提示
+    def _code_arm(self):
+        """装了断点、游戏在跑：后台等一次命中，命中就报出来。"""
+        if not (self._can_watch() and getattr(self, "c_breaks", None)):
+            return
+        if getattr(self, "_code_waiting", False):
+            return
+        self._code_waiting = True
+        self._code_wait_stop = threading.Event()
+        n = self.n
+
+        def job():
+            end = time.time() + 120
+            while time.time() < end:
+                if self._code_wait_stop.is_set() or not self.c_breaks:
+                    return ""
+                pkt = n._read_packet_timeout(0.3)
+                if self._code_wait_stop.is_set():
+                    return ""
+                if pkt and pkt.startswith("T"):
+                    return pkt
+            return ""
+
+        def done(pkt):
+            self._code_waiting = False
+            if not pkt:
+                return
+            pc = n._pc_of(pkt)
+            if pc:
+                self.n.running = False              # 断点命中：目标现在是停着的
+                msg = "断点命中：停在 %s（F5 继续）" % self._m(pc)
+                self.status.config(text=msg)
+                self.c_info.config(text=msg)
+                self.code_show(pc)
+                self.code_regs()
+
+        self.run(job, done, None,
+                 on_error=lambda m: setattr(self, "_code_waiting", False))
+
+    def _code_disarm(self):
+        if getattr(self, "_code_waiting", False):
+            self._code_wait_stop.set()
+            self._code_waiting = False
+    def _code_need(self):
+        if not self.n or not self._can_watch():
+            self.status.config(text="断点 / 运行到需要连接模拟器")
+            return False
+        if getattr(self.n, "watch_running", False):
+            self.status.config(text="先停掉读写监视，再用断点")
+            return False
+        return True
+
+    def code_break(self):
+        cur = self.code_pick()
+        if not cur or not self._code_need():
+            return
+        self._code_disarm()
+        addr = cur[0]
+        on = addr not in self.c_breaks
+        try:
+            ok = self.n.dbg_break(addr, on)
+        except (NxError, OSError) as e:
+            self.status.config(text="× %s" % str(e).splitlines()[0])
+            return
+        if not ok:
+            self.status.config(text="断点没装上：模拟器拒绝了 Z0")
+            return
+        if on:
+            self.c_breaks.add(addr)
+        else:
+            self.c_breaks.discard(addr)
+        keep = self._code_base
+        self.code_show(keep)
+        self.conf["breaks"] = sorted(self.c_breaks)      # 崩溃后下次连接能清掉残留的 brk
+        save_conf(self.conf)
+        if on:
+            self._code_arm()
+        self.status.config(text="已%s断点 %s" % ("设置" if on else "取消", self._m(addr)))
+
+    def code_runto(self):
+        cur = self.code_pick()
+        if not cur or not self._code_need():
+            return
+        self._code_disarm()
+        addr = cur[0]
+
+        def job():
+            return self.n.dbg_run_to(addr, 8.0)
+
+        def done(pc):
+            if pc:
+                self.n.running = False
+                msg = "已停在 %s，可按 F5 继续" % self._m(pc)
+                self.status.config(text=msg)
+                self.c_info.config(text=msg)
+                self.code_show(pc)
+                self.code_regs()
+            else:
+                self.status.config(text="8 秒内没执行到 %s（可能根本没走到）" % self._m(addr))
+
+        self.run(job, done, "运行到 %s…" % self._m(addr),
+                 on_error=lambda m: self.status.config(text="× " + str(m).splitlines()[0]))
+
+    def code_continue(self):
+        if not self._code_need():
+            return
+        try:
+            self.n.dbg_continue()
+        except (NxError, OSError) as e:
+            self.status.config(text="× %s" % str(e).splitlines()[0])
+            return
+        self.status.config(text="已继续运行（断点命中会提示）")
+        self._code_arm()
+
+    # ---- 在代码里找字节（AOB）
+    @staticmethod
+    def _aob_regex(pat):
+        pat = pat.replace(",", " ").strip()
+        if not pat:
+            raise ValueError("字节是空的")
+        parts = []
+        for tok in pat.split():
+            if tok in ("??", "**", "?"):
+                parts.append(b".")
+                continue
+            tok = tok.replace("0x", "").replace("0X", "")
+            if len(tok) % 2 or any(c not in "0123456789abcdefABCDEF" for c in tok):
+                raise ValueError(tok)
+            parts.append(re.escape(bytes.fromhex(tok)))
+        return re.compile(b"".join(parts), re.DOTALL)
+
+    def _scan_aob(self, rx, limit=2000):
+        n = self.n
+        main = getattr(n, "main_addr", 0)
+        regs = [r for r in (self.regions or [])
+                if (r.perm & 4) and main <= r.addr < main + 0x8000000]
+        out = []
+        for r in regs:
+            addr, tail = r.addr, b""
+            while addr < r.end and len(out) < limit:
+                k = min(0x100000, r.end - addr)
+                data, err = n.read(addr, k)
+                if err or not data:
+                    addr += k
+                    tail = b""
+                    continue
+                buf = tail + data
+                base = addr - len(tail)
+                for m in rx.finditer(buf):
+                    at = base + m.start()
+                    al = at & ~3                # 指令必须 4 字节对齐
+                    i = al - base
+                    word = (int.from_bytes(buf[i:i + 4], "little")
+                            if 0 <= i and i + 4 <= len(buf) else None)
+                    out.append([at, word])
+                    if len(out) >= limit:
+                        break
+                tail = buf[-64:]
+                addr += len(data)
+        # 结果表要显示「这里是一条什么指令」：没带出来的补读一次
+        for row in out[:600]:
+            if row[1] is None:
+                d, err = n.read(row[0] & ~3, 4)
+                if not err and len(d) >= 4:
+                    row[1] = struct.unpack("<I", d)[0]
+        return out
+
+    def code_find(self):
+        if not self._can_watch():
+            self.status.config(text="在代码里找字节需要连接模拟器")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("在代码里找字节（AOB）")
+        win.geometry("660x460")
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(bar, text="字节").pack(side="left")
+        ent = ttk.Entry(bar, width=42)
+        ent.pack(side="left", padx=4)
+        Tip(ent, "十六进制字节，空格分隔；?? = 任意字节。\n"
+                 "例：48 8B ?? 05   或   00 00 80 D2")
+        ttk.Button(bar, text="查找", width=6,
+                   command=lambda: run()).pack(side="left")
+        info = ttk.Label(win, text="在 main 的可执行段里找（右键结果可做钩子）",
+                         foreground="#6b7684")
+        info.pack(anchor="w", padx=8)
+        wrap = ttk.Frame(win)
+        wrap.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        tree = ttk.Treeview(wrap, columns=("addr", "insn"), show="headings",
+                            style="Grid.Treeview")
+        tree.heading("addr", text="地址")
+        tree.column("addr", width=150, anchor="w")
+        tree.heading("insn", text="指令")
+        tree.column("insn", width=440, anchor="w")
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        def run():
+            try:
+                rx = self._aob_regex(ent.get())
+            except ValueError as e:
+                info.config(text="字节写法不对：%s" % e)
+                return
+            info.config(text="扫描中…")
+
+            def done(rows):
+                tree.delete(*tree.get_children())
+                for a, w in rows:
+                    insn = ""
+                    if w is not None:
+                        insn = disasm_one(struct.pack("<I", w), a & ~3)
+                    if (a & 3) and insn:
+                        insn += "    （命中不对齐，钩子做在 M+%X）" % (a & ~3)
+                    tree.insert("", "end", values=(self._m(a), insn))
+                info.config(text="找到 %d 处%s" % (len(rows),
+                                                  "（只列前 2000）" if len(rows) >= 2000 else ""))
+
+            self.run(lambda: self._scan_aob(rx), done, None,
+                     on_error=lambda m: info.config(text="× " + str(m).splitlines()[0]))
+
+        def cur_addr():
+            sel = tree.selection()
+            if not sel:
+                return 0
+            return self._addr_of(tree.item(sel[0], "values")[0])
+
+        def jump(ev=None):
+            a = cur_addr()
+            if a:
+                self.code_show(a)
+
+        def mk_hook():
+            a = cur_addr()
+            if not a:
+                info.config(text="先选一行")
+                return
+            self.aob_hook(a, ent.get().strip())
+
+        def copy_addr():
+            a = cur_addr()
+            if a:
+                self.copy_text(tree.item(tree.selection()[0], "values")[0])
+
+        menu = tk.Menu(win, tearoff=0)
+        menu.add_command(label="用这段字节做钩子…", command=mk_hook)
+        menu.add_command(label="在 Code 页查看", command=jump)
+        menu.add_separator()
+        menu.add_command(label="复制地址", command=copy_addr)
+        menu.add_command(label="复制这个字节模式",
+                         command=lambda: self.copy_text(ent.get().strip()))
+
+        def popup(ev):
+            iid = tree.identify_row(ev.y)
+            if not iid:
+                return
+            tree.selection_set(iid)
+            menu.tk_popup(ev.x_root, ev.y_root)
+
+        tree.bind("<Button-3>", popup)
+        tree.bind("<Double-1>", jump)
+        ent.bind("<Return>", lambda e: run())
+        ent.focus_set()
+
+    def aob_hook(self, addr, pat=""):
+        """AOB 命中处直接做钩子：入口换成 b cave（指令要 4 字节对齐）。"""
+        base = addr & ~3
+        if base != addr:
+            self.status.config(text="AOB 命中 M+%X 不对齐，按 M+%X 那条指令做钩子"
+                               % (addr, base))
+        self.hook_dialog(base, note=pat)
+
+    def code_follow(self):
+        """跳到这条指令指向的地方（b / bl / cbz 后面的 #0x…）。"""
+        cur = self.code_pick()
+        if not cur:
+            return
+        m = re.search(r"#(?:0x)?([0-9A-Fa-f]{4,})\s*$", cur[2])
+        if not m:
+            self.status.config(text="这条指令没有固定目标（寄存器间接跳转？）")
+            return
+        self.code_show(int(m.group(1), 16))
+
+    # ---- Patch / Callers
+    def code_patch(self):
+        cur = self.code_pick()
+        if not cur:
+            self.status.config(text="先在 Code 页选一条指令")
+            return
+        addr, word_hex = cur[0], cur[1]
+        try:
+            word = int(word_hex, 16)
+        except ValueError:
+            return
+        main = getattr(self.n, "main_addr", 0)
+        PatchDialog(self, addr, addr - main, word)
+
+    def _scan_callers(self, target):
+        """扫 main 的代码段，找 b/bl 目标等于 target 的指令（不解码全部指令，只看 opcode）。"""
+        n = self.n
+        main = getattr(n, "main_addr", 0)
+        regs = [r for r in (self.regions or [])
+                if (r.perm & 4) and main <= r.addr < main + 0x8000000]
+        out = []
+        for r in regs:
+            addr = r.addr
+            while addr < r.end:
+                k = min(0x100000, r.end - addr)
+                data, err = n.read(addr, k)
+                if err or not data:
+                    addr += k
+                    continue
+                for i in range(len(data) // 4):
+                    w = struct.unpack_from("<I", data, i * 4)[0]
+                    op = w >> 26
+                    if op != 0x25 and op != 0x05:      # bl / b
+                        continue
+                    imm = w & 0x3FFFFFF
+                    if imm & 0x2000000:
+                        imm -= 0x4000000
+                    if addr + i * 4 + imm * 4 == target:
+                        out.append((addr + i * 4, "bl" if op == 0x25 else "b"))
+                addr += len(data)
+        return out
+
+    def code_callers(self):
+        cur = self.code_pick()
+        if not cur or not self._can_watch():
+            self.status.config(text="先在 Code 页选一个地址")
+            return
+        target = cur[0]
+
+        def job():
+            return self._scan_callers(target)
+
+        def done(rows):
+            self.status.config(text="%s 有 %d 处调用" % (self._m(target), len(rows)))
+            self._show_callers(target, rows)
+
+        self.run(job, done, "扫调用者…",
+                 on_error=lambda m: self.status.config(text="× " + str(m).splitlines()[0]))
+
+    def _show_callers(self, target, rows):
+        win = tk.Toplevel(self.root)
+        win.title("谁调用了 M+%X" % (target - getattr(self.n, "main_addr", 0)))
+        win.geometry("520x420")
+        ttk.Label(win, text="共 %d 处（双击跳到那边）" % len(rows),
+                  foreground="#6b7684", padding=(8, 6)).pack(anchor="w")
+        wrap = ttk.Frame(win)
+        wrap.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        tree = ttk.Treeview(wrap, columns=("addr", "kind"), show="headings",
+                            style="Grid.Treeview")
+        for c, txt, w in (("addr", "指令地址", 200), ("kind", "类型", 80)):
+            tree.heading(c, text=txt)
+            tree.column(c, width=w, anchor="w")
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for a, kind in rows:
+            tree.insert("", "end", values=(self._m(a), kind))
+        tree.bind("<Double-1>", lambda e: (
+            self.code_show(self._addr_of(tree.item(tree.selection()[0], "values")[0]))
+            if tree.selection() else None))
+
     def _build_tabs(self):
         """自绘页签：只改颜色，不影响其它控件的系统主题。"""
         self._tab_pairs = []
@@ -4626,6 +5332,8 @@ class App(object):
 
     def _sync_tabs(self):
         cur = self.nb.select()
+        if cur != str(self.t_code):
+            self._code_disarm()            # 离开 Code 页就别等断点了，免得抢包
         if cur == str(self.t_cheat) and not self.bid and self.n \
                 and not getattr(self, "_bid_busy", False):
             self.root.after(80, self._bid_scan)      # 切到 Cheats 页时补读一次
@@ -7784,8 +8492,9 @@ class App(object):
             messagebox.showerror("模拟器", "\n\n".join(errs))
             return
         kind = getattr(self.n, "kind_name", "模拟器")
-        try:                         # 上次异常退出可能把观察点留在模拟器里
+        try:                         # 上次异常退出可能把观察点 / 断点留在模拟器里
             self.n.stale_watch = self.conf.get("watch_last")
+            self.n.stale_breaks = self.conf.get("breaks")
         except AttributeError:
             pass
         self.info.config(text="%s已连接，等待游戏加载…" % (kind and "[%s] " % kind))
@@ -7864,6 +8573,11 @@ class App(object):
 
     def disconnect(self):
         if self.n:
+            for a in list(getattr(self, "c_breaks", ())):
+                try:
+                    self.n.dbg_break(a, False)      # 先拆断点，不然 stub 会把 brk 留在代码里
+                except (OSError, NxError):
+                    pass
             try:
                 if getattr(self.n, "watch_supported", lambda: False)():
                     self.n.watch_stop()
@@ -7905,6 +8619,11 @@ class App(object):
         finally:
             try:
                 if self.n:
+                    for a in list(getattr(self, "c_breaks", ())):
+                        try:
+                            self.n.dbg_break(a, False)      # 关窗前先把断点拆干净
+                        except (OSError, NxError):
+                            pass
                     if getattr(self.n, "watch_supported", lambda: False)():
                         try:
                             self.n.watch_stop()      # 先停观察点，不然游戏会停在断点上
