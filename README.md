@@ -6,3 +6,11 @@
 我只是习惯了JNoexsClient.jar的界面使用习惯才做的这个工具；
 
 <img src="https://github.com/Ruimusume/SwitchRAM-Search/blob/main/Switch%20RAM%20Search.png?raw=true" />
+
+# 使用方法
+1.Swtich放入解压的054e4f4558454000文件开启Noexes端口；<br>
+2.填入Switch连接的IP点 连接 即可；<br>
+
+## 搜索支持
+搜索功能支持1、2、4、8、单浮点、双浮点长度；<br>
+搜索列表支持结果地址数值刷新；<br>
