@@ -1,6 +1,10 @@
-# Switc RAM Search
+# Switc RAM Search for Noexes
 ![Github latest downloads](https://img.shields.io/github/downloads/Ruimusume/SwitchRAM-Search/total.svg)<br>
-这是Python语言，用Noexes端口连接Switch找数值做金手指的工具；<br>
+
+用 Python + tkinter 写的 Windows 客户端，通过 **[Noexes](https://github.com/tomvita/Noexes)** 的 TCP 端口直连 Switch；<br>
+在 PC 上完成「数值搜索 → 找指针 → 生成金手指」这一整套流程，交互尽量贴近 Cheat Engine / Breeze Studio；<br>
+单文件、零第三方依赖。
+
 结合了[Noexes](https://github.com/tomvita/Noexes)、[PointerSearcher-SE](https://github.com/tomvita/PointerSearcher-SE)、[Breeze Studio](https://github.com/tomvita/Breeze-Studio)的工具特征；<br>
 当然这些工具全是[tomvita](https://github.com/tomvita)这位开发者的功劳；<br>
 我只是习惯了JNoexsClient.jar的使用习惯才做的这个工具；
@@ -54,3 +58,25 @@
 支持表达式地址转大气层用金手指格式；<br>
 支持导入导出金手指文件；<br>
 支持金手指文件开启关闭验证；<br>
+
+## 文件结构
+
+```
+NxSearch.pyw        主程序（单文件）
+config.json         配置：IP、窗口位置、指针参数（自动生成）
+ptr/<TID>.txt       指针搜索历史，每个游戏一份
+img/app.ico         图标
+img/img.png         关于页头像
+```
+
+## 致谢
+
+这个工具是站在别人肩膀上做出来的，特别感谢：
+
+- **[tomvita](https://github.com/tomvita)** — Breeze / Breeze Studio / EdiZon SE / Noexes fork 的作者。
+  本项目的指针搜索思路（jump back、按层回溯、Offset Num / Range / last_range）、金手指代码格式、
+  PC 端与脚本化的交互方式，都直接受他这些工具的启发；`breeze_studio` 里的 Python 实现也是我重要的对照资料。
+- **mdbell** — JNoExsClient / Noexes 原作者。本项目的协议实现（READ / QUERY_MULTI / 0x19 DumpPtr 等）
+  来自对其开源客户端与服务端源码的阅读和真机抓包验证。
+- **[Takumi4685](https://github.com/Takumi4685)** — PointerSearcher-SE（MIT）。指针回溯算法的工程参考。
+- **Atmosphere / dmnt** 团队与文档：金手指代码类型表、cheat 加载流程等。
