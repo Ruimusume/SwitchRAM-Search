@@ -1,5 +1,7 @@
 # Switc RAM Search
 这是Python语言，用Noexes端口连接Switch找数值做金手指的工具；<br>
 结合了[Noexes](https://github.com/tomvita/Noexes)、[PointerSearcher-SE](https://github.com/tomvita/PointerSearcher-SE)、[Breeze Studio](https://github.com/tomvita/Breeze-Studio)的工具特征；
+当然这些工具全是[tomvita](https://github.com/tomvita)这位开发者的功劳；
+我只是习惯了JNoexsClient.jar的界面使用习惯才做的这个工具；
 
 <img src="https://github.com/Ruimusume/SwitchRAM-Search/blob/main/Switch%20RAM%20Search.png?raw=true" />
