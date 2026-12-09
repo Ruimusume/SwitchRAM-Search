@@ -31,7 +31,7 @@ import webbrowser
 from tkinter import ttk, messagebox, filedialog
 
 APP_NAME = "Switch RAM Search for Noexes"
-APP_VER = "1.0.0"
+APP_VER = "1.0.2"
 
 # ====================================================================== 协议
 PORT = 7331
@@ -2020,6 +2020,7 @@ class App(object):
         self.hit_menu.add_command(label="跳转到内存页", command=self.open_hit)
         self.hit_menu.add_command(label="复制地址", command=self.copy_hit_addr)
         self.hit_menu.add_command(label="寻找指针", command=self.ptr_from_hit)
+        self.hit_menu.add_command(label="添加到监视列表", command=self.hit_to_watch)
         self.hit_menu.add_command(label="制作金手指…", command=self.hit_to_cheat)
         self.hit_menu.add_separator()
         self.hit_menu.add_command(label="删除该行（从结果里过滤掉）", command=self.delete_hit)
@@ -2721,6 +2722,17 @@ class App(object):
         self.cheat_add(expr=expr, size=size, value=value,
                        name="金手指 %d" % (len(self.cheats) + 1))
 
+    def hit_to_watch(self):
+        """搜索结果右键 → 添加到监视列表。"""
+        sel = self.tree.selection()
+        if not sel:
+            return
+        try:
+            addr = int(self.tree.item(sel[0], "values")[0], 16)
+        except (ValueError, IndexError, tk.TclError):
+            return
+        self.watch_add_addr(addr, self.vtype.get())
+
     def hit_to_cheat(self):
         """搜索结果右键 → 制作金手指。"""
         sel = self.tree.selection()
@@ -2753,6 +2765,13 @@ class App(object):
             return
         self.cheat_add(expr=expr, size=size, value=value,
                        name="金手指 %d" % (len(self.cheats) + 1))
+
+    def mem_to_watch(self):
+        """内存查看右键 → 添加选中地址到监视列表。"""
+        if not self.sel:
+            messagebox.showinfo("监视列表", "先在内存里点选一个地址")
+            return
+        self.watch_add_addr(self.sel, self.wtype.get())
 
     def mem_to_cheat(self):
         """内存查看右键 → 制作金手指（默认 4 字节，值取当前字节）。"""
@@ -4085,12 +4104,7 @@ class App(object):
         if i is None:
             return
         base, offs = self.ptr_chains[i]
-        self.watch.append({"expr": chain_text(base, offs), "type": self.p_type.get(),
-                           "addr": None, "raw": None, "err": "", "lock": False,
-                           "refresh": True, "defval": None, "defval_text": ""})
-        self.watch_render()
-        self.watch_refresh()
-        self.status.config(text="已添加到监视列表")
+        self.watch_add_expr(chain_text(base, offs), self.p_type.get())
 
     def ptr_to_cheat(self):
         """指针结果右键 → 制作金手指（预填链、宽度和当前值）。"""
@@ -4165,10 +4179,34 @@ class App(object):
             return
         self.watch.append({"expr": expr, "type": self.w_type.get(), "addr": None,
                            "raw": None, "err": "", "lock": False, "refresh": True,
-                           "defval": None, "defval_text": ""})
+                           "defval": None, "defval_text": "", "fixed": False})
         self.w_expr.delete(0, "end")
         self.watch_render()
         self.watch_refresh()
+
+    def watch_add_addr(self, addr, type_name=None):
+        """把绝对地址加进监视列表。
+
+        内存页/搜索结果用的是「当下地址」，直接用绝对地址表达，
+        不换算成 main+偏移—— 换算一旦差一段，监视到的就是错地址。
+        """
+        if not addr:
+            return False
+        return self.watch_add_expr(addr_plain(addr), type_name)
+
+    def watch_add_expr(self, expr, type_name=None):
+        """把一个地址/链加进监视列表（各页右键共用）。"""
+        expr = (expr or "").strip()
+        if not expr:
+            return False
+        self.watch.append({"expr": expr, "type": type_name or self.w_type.get(),
+                           "addr": None, "raw": None, "err": "", "lock": False,
+                           "refresh": True, "defval": None, "defval_text": "",
+                           "fixed": False})
+        self.watch_render()
+        self.watch_refresh()
+        self.status.config(text="已添加到监视列表：" + expr)
+        return True
 
     def watch_clear(self):
         self.watch = []
@@ -4257,16 +4295,36 @@ class App(object):
         ent.bind("<Escape>", lambda e: ent.destroy())
 
     def _watch_edit_expr(self, it, iid, col):
-        var = tk.StringVar(value=it["expr"])
+        # 两列互不影响：#3 改「当下地址」（固定住，不再看表达式）；#2 改表达式（恢复按链解析）
+        is_addr = col == "#3"
+        start = (addr_plain(it["addr"]) if is_addr and it.get("addr") else
+                 ("" if is_addr else it["expr"]))
+        var = tk.StringVar(value=start)
 
         def commit():
             t = var.get().strip()
-            if not t or t == it["expr"]:
+            if not t:
                 return
-            it["expr"] = t
-            it["addr"] = None
-            it["raw"] = None
-            it["err"] = ""
+            if is_addr:
+                try:
+                    a = int(t.replace("0x", "").replace("0X", ""), 16)
+                except ValueError:
+                    self.status.config(text="地址不是十六进制：" + t)
+                    return
+                if it.get("fixed") and it.get("addr") == a:
+                    return
+                it["addr"] = a
+                it["fixed"] = True          # 地址固定，表达式列保持原样
+                it["err"] = ""
+                self.status.config(text="已固定地址 %s（表达式列不再生效）" % addr_plain(a))
+            else:
+                if t == it["expr"]:
+                    return
+                it["expr"] = t
+                it["fixed"] = False         # 回到按表达式解析
+                it["addr"] = None
+                it["raw"] = None
+                it["err"] = ""
             self.watch_render()
             self.watch_refresh()
 
@@ -4409,16 +4467,19 @@ class App(object):
         def job():
             res = []
             for it in items:
-                expr = it["expr"].strip()
                 size = TYPES.get(it["type"], 4)
-                try:
-                    if all(c in "0123456789abcdefABCDEFxX" for c in expr):
-                        a = int(expr, 16)
-                    else:
-                        a = self.eval_pointer(expr)
-                except Exception as e:                 # noqa: BLE001
-                    res.append((it, None, None, str(e)[:40]))
-                    continue
+                if it.get("fixed") and it.get("addr"):
+                    a = it["addr"]          # 地址列被手动改过：直接用这个地址，不看表达式
+                else:
+                    expr = it["expr"].strip()
+                    try:
+                        if all(c in "0123456789abcdefABCDEFxX" for c in expr):
+                            a = int(expr, 16)
+                        else:
+                            a = self.eval_pointer(expr)
+                    except Exception as e:                 # noqa: BLE001
+                        res.append((it, None, None, str(e)[:40]))
+                        continue
                 if it.get("lock"):
                     if not it.get("defval") and it.get("defval_text"):
                         try:
@@ -4725,6 +4786,7 @@ class App(object):
         self.mem_menu.add_command(label="复制地址", command=self.copy_sel_addr)
         self.mem_menu.add_separator()
         self.mem_menu.add_command(label="寻找指针", command=self.ptr_from_mem)
+        self.mem_menu.add_command(label="添加到监视列表", command=self.mem_to_watch)
         self.mem_menu.add_command(label="制作金手指…", command=self.mem_to_cheat)
         self.hexbox.bind("<Button-3>", self.popup_mem)
         self.root.bind_all("<Control-c>", self._global_copy, add="+")
@@ -5028,12 +5090,14 @@ class App(object):
         self.status.config(text="已复制地址 %s" % s)
 
     def popup_mem(self, ev):
-        try:                      # 右键也把鼠标下的字节选中，这样“寻找指针”用的是它
+        try:                      # 右键也把鼠标下的字节选中，这样“寻找指针/加监视”用的是它
             line, col = self._idx(ev)
             k = self._byte_of(col)
-            self.sel = self.cur + (line - 1) * 16 + k
+            off_k = 15 - k if self._big_endian() else k
+            self.sel = self._buf_start + (line - 1) * 16 + off_k   # 用页首址，不是 cur
             self._anchor = self._cur = (line, k)
             self._apply_sel()
+            self._show_sel(self.sel)
         except (tk.TclError, ValueError):
             pass
         self.mem_menu.tk_popup(ev.x_root, ev.y_root)
@@ -6588,8 +6652,25 @@ class App(object):
             self.root.clipboard_append(addr_plain(a))
             self.status.config(text="已复制地址 %s" % addr_plain(a))
 
+        def cur_addr():
+            return st["sel_a"] if st["sel_a"] is not None else st["addr"]
+
+        def menu_watch():
+            self.watch_add_addr(cur_addr(), self.wtype.get())
+
+        def menu_cheat():
+            a = cur_addr()
+            size = TYPES.get(self.wtype.get(), 4)
+            base = st["addr"]
+            data = st.get("data") or b""
+            off = a - base
+            raw = data[off:off + size] if 0 <= off <= len(data) - size else None
+            self._cheat_from_addr(a, size, raw)
+
         menu = tk.Menu(win, tearoff=0)
         menu.add_command(label="复制地址", command=copy_addr)
+        menu.add_command(label="添加到监视列表", command=menu_watch)
+        menu.add_command(label="制作金手指…", command=menu_cheat)
         menu.add_separator()
         menu.add_command(label="寻找指针",
                          command=lambda: self._mv_goto_ptr(
