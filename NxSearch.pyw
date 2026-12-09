@@ -1,6 +1,10 @@
 ﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""NxSearch.pyw —— Noexes 客户端：数值搜索 / 指针回溯 / 金手指生成（单文件，不依赖任何外部模块）
+"""NxSearch.pyw —— Switch 内存搜索 / 指针回溯 / 金手指生成（单文件）
+
+实机走 Noexes（TCP 7331）；模拟器走 GDB Stub + 内存镜像直读（eden / yuzu 系）。
+两种后端接口同名（prepare / read / write / read_spans / all_regions / dump_ptr），
+Upper 层（搜索 / 内存 / 监视 / 指针 / 金手指）不区分后端。
 
 为什么是单文件：之前拆成 noexes_link/noexes_dump 两个模块，被清理掉之后就打不开了。
 
@@ -17,9 +21,12 @@
 """
 
 import bisect
+import ctypes
+import ctypes.wintypes as wt
 import json
 import os
 import queue
+import re
 import socket
 import struct
 import sys
@@ -30,8 +37,34 @@ import tkinter as tk
 import webbrowser
 from tkinter import ttk, messagebox, filedialog
 
-APP_NAME = "Switch RAM Search for Noexes"
-APP_VER = "1.0.2"
+try:                                       # 反汇编/汇编：没装也能用，只是钩子做不了
+    import capstone
+except ImportError:                        # pragma: no cover
+    capstone = None
+
+try:
+    import keystone
+except ImportError:                        # pragma: no cover
+    keystone = None
+
+_CS = None
+
+
+def disasm_one(raw, addr=0):
+    """把 4 字节指令变成 "str w0, [x1, #0x10]"；没装 capstone 就返回十六进制。"""
+    global _CS
+    if not raw:
+        return "?"
+    if capstone is None or len(raw) < 4:
+        return raw[:4].hex().upper()
+    if _CS is None:
+        _CS = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    for ins in _CS.disasm(bytes(raw[:4]), addr):
+        return "%s %s" % (ins.mnemonic, ins.op_str)
+    return raw[:4].hex().upper()
+
+APP_NAME = "Switch RAM Search (Noexes / Emu)"
+APP_VER = "1.1.0"
 
 # ====================================================================== 协议
 PORT = 7331
@@ -65,10 +98,11 @@ DEFAULT_IP = "192.168.0.0"
 PTRDIR = os.path.join(HERE, "ptr")      # 搜索历史：每个游戏一份，自动追加
 READ_CHUNK = 0x200000
 # 指针扫描默认参数（对齐 Breeze：search_range / last_range / num_offsets / depth）
-PTR_DEPTH, PTR_RANGE, PTR_LAST = 4, 0x2000, 0x100
-PTR_NUM, PTR_MAXNODE = 8, 10000
+PTR_DEPTH, PTR_RANGE, PTR_LAST = 4, 0x800, 0x100
+PTR_NUM, PTR_MAXNODE = 1, 10000
 PTR_BUDGET, PTR_CHAINS = 120, 50
 TAB_PINK = "#FF346F"            # 选中页签 / 列表选中的主色（统一色系）
+MEM_WIN_W = 710                  # 弹窗内存查看的宽度（工具条一行放得下）
 PTR_SHOW = 20000                 # 表里最多画多少行（数据本身不限）
 PTR_CHAIN_MAX = 200000           # “全部”时的内部硬上限，防止真炸
 TYPES = {"1 字节": 1, "2 字节": 2, "4 字节": 4, "8 字节": 8}
@@ -365,6 +399,9 @@ class Region(object):
 
 
 class Nx(object):
+    is_emu = False               # 实机（Noexes）。UI 只看这个标志，不 import 具体类
+    kind_name = ""
+
     def __init__(self, host, port=PORT, timeout=20.0):
         try:
             self.sock = socket.create_connection((host, port), timeout=5.0)
@@ -797,6 +834,1347 @@ class Nx(object):
         return pid, regs
 
 
+# ====================================================================== 模拟器后端
+GDB_HEX_RE = re.compile(r"^[0-9A-Fa-f]*$")
+GDB_RANGE_RE = re.compile(r"(?:0x)?([0-9A-Fa-f]+)\s*-\s*(?:0x)?([0-9A-Fa-f]+)\s+(\S+)(.*)")
+
+
+class GdbNx(object):
+    """eden / yuzu 系模拟器的 GDB Stub 后端（GDB Remote Serial Protocol）。
+
+    接口和 Nx 对齐，上层（搜索 / 内存 / 监视 / 指针 / 金手指）不用改：
+        prepare()  read()  write()  read_spans()  all_regions()
+        main_addr  heap_addr  tid  build_id()
+
+    映射来自 eden 的 monitor 扩展 `qRcmd,mappings`，格式：
+        0x0084a96000 - 0x0085bccfff r-x Code ----- [0, 0]
+    """
+
+    GDB_PORT = 6543
+    PACKET = 0x4000          # qSupported 报的 PacketSize=4000（十六进制）= 16 KB
+    MAIN_MIN = 0x10000       # 小于 64 KB 的可执行段是 rtld / stub，不算主程序
+    DUMP_HEAP_CAP = 0x10000000   # 抓指针对时堆最多扫前 256 MB（GDB 只有 16 MB/s）
+
+    is_emu = True            # 模拟器（GDB Stub）。接口名字和 Nx 对齐，但实现完全分开
+    kind_name = "模拟器·GDB"
+
+    def __init__(self, host="127.0.0.1", port=GDB_PORT, timeout=8.0):
+        self.host, self.port = host, port
+        self.timeout = timeout
+        self.lock = threading.RLock()
+        self.buf = b""
+        self.maps = []            # [(start, end, perm, name)]
+        self.main_addr = 0
+        self.heap_addr = 0
+        self.heap_end = 0
+        self.last_dump_note = ""
+        self.tid = 0
+        self.pid = 0
+        self.running = True
+        self.diag = []
+        self.broken = False
+        # 数据观察点（谁读写了这个地址）
+        self.watch_hits = []
+        self.watch_error = ""
+        self.watch_running = False
+        self.watch_addr = 0
+        self.watch_size = 0
+        self.watch_kind = "w"
+        self.watch_max = 2000
+        self._watch_on = False
+        self._pending = []
+        self._watch_stop = threading.Event()
+        self._watch_thread = None
+        try:
+            self.sock = socket.create_connection((host, port), timeout=timeout)
+        except OSError as e:
+            raise NxError("连不上模拟器 %s:%d（%s）\n\n"
+                          "确认：eden 已经运行游戏，且设置里勾上了 Enable GDB Stub"
+                          % (host, port, e))
+        self.sock.settimeout(timeout)
+        for cmd, t in (("qSupported:multiprocess+;swbreak+;hwbreak+", 4),
+                       ("?", 3)):
+            try:
+                self.command(cmd, timeout=t)
+            except NxError:
+                pass
+
+    # ---------- RSP ----------
+    def _send(self, payload):
+        data = payload.encode()
+        self.sock.sendall(b"$" + data + b"#%02x" % (sum(data) & 0xFF))
+
+    def _fill(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise NxError("模拟器关闭了 GDB 连接")
+        self.buf += chunk
+
+    def _read_packet(self):
+        while True:
+            while self.buf[:1] in (b"+", b"-"):
+                if self.buf[:1] == b"-":
+                    raise NxError("GDB 收到 NAK")
+                self.buf = self.buf[1:]
+            if b"$" not in self.buf:
+                self._fill()
+                continue
+            start = self.buf.index(b"$")
+            end = self.buf.find(b"#", start)
+            if end < 0 or len(self.buf) < end + 3:
+                self._fill()
+                continue
+            payload = self.buf[start + 1:end]
+            self.buf = self.buf[end + 3:]
+            try:
+                self.sock.sendall(b"+")
+            except OSError:
+                pass
+            return payload.decode("ascii", "replace")
+
+    def command(self, payload, timeout=None):
+        with self.lock:
+            if not self.sock:
+                raise NxError("GDB 尚未连接")
+            old = self.sock.gettimeout()
+            if timeout is not None:
+                self.sock.settimeout(timeout)
+            try:
+                self._send(payload)
+                return self._read_packet()
+            except OSError as e:
+                raise NxError("%s 失败：%s" % (payload.split(",")[0], e))
+            finally:
+                try:
+                    self.sock.settimeout(old)
+                except OSError:
+                    pass
+
+    def monitor(self, text):
+        """qRcmd：eden 回的是十六进制编码的文本"""
+        try:
+            r = self.command("qRcmd," + text.encode().hex(), timeout=8)
+        except NxError:
+            return ""
+        if r and len(r) % 2 == 0 and GDB_HEX_RE.match(r):
+            try:
+                return bytes.fromhex(r).decode("utf-8", "replace")
+            except ValueError:
+                pass
+        return r if r not in ("OK", "") else ""
+
+    def _continue(self):
+        """放行：运行中不会有回包，所以只发不等"""
+        with self.lock:
+            try:
+                self._send("c")
+                self.sock.settimeout(0.15)
+                try:
+                    self.sock.recv(64)
+                except OSError:
+                    pass
+                self.sock.settimeout(self.timeout)
+            except OSError:
+                pass
+        self.running = True
+
+    # ---------- 内存 ----------
+    def read(self, addr, size, strict=False):
+        out = bytearray()
+        done = 0
+        while done < size:
+            n = min(self.PACKET, size - done)
+            try:
+                r = self.command("m%x,%x" % (addr + done, n))
+            except NxError:
+                return bytes(out), 1
+            if not r or not GDB_HEX_RE.match(r) or len(r) % 2:
+                return bytes(out), 1
+            out += bytes.fromhex(r)
+            done += n
+        return bytes(out), 0
+
+    def write(self, addr, data):
+        data = bytes(data)
+        done = 0
+        while done < len(data):
+            part = data[done:done + self.PACKET]
+            r = self.command("M%x,%x:%s" % (addr + done, len(part), part.hex().upper()))
+            if r != "OK":
+                raise NxError("写 0x%X 失败：%r" % (addr + done, r))
+            done += len(part)
+        return 0
+
+    def read_spans(self, addrs, size, window=0x1000, progress=None):
+        out = {}
+        pending = sorted(set(addrs))
+        i = 0
+        while i < len(pending):
+            lo = pending[i]
+            j = i + 1
+            while j < len(pending) and pending[j] + size - lo <= window:
+                j += 1
+            span = pending[j - 1] + size - lo
+            data, err = self.read(lo, span)
+            if not err:
+                for a in pending[i:j]:
+                    off = a - lo
+                    out[a] = data[off:off + size] if off + size <= len(data) else None
+            else:
+                for a in pending[i:j]:
+                    d, e = self.read(a, size)
+                    out[a] = None if e or len(d) < size else d
+            i = j
+        return out
+
+    # ---------- 写 ----------
+    def poke(self, addr, value, size):
+        """和 Nx.poke 同名同义（固定宽度写）。"""
+        fmt = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}[size]
+        self.write(addr, struct.pack(fmt, value & ((1 << (size * 8)) - 1)))
+        return 0
+
+    rc_text = Nx.rc_text              # 状态码文案两边共用
+
+    def _main_span(self):
+        """main 模块的连续可读范围 (起, 止)：判断「源地址在不在 main 里」用。"""
+        lo = self.main_addr
+        if not lo:
+            return 0, 0
+        hi = lo
+        for r in self.all_regions():
+            if not r.readable or r.end <= hi:
+                continue
+            if r.addr - hi > 0x10000:
+                if r.addr > hi:
+                    break
+                continue
+            hi = r.end
+        return lo, min(hi, lo + 0x4000000)
+
+    def _heap_span(self):
+        if self.heap_addr and self.heap_end > self.heap_addr:
+            return self.heap_addr, self.heap_end
+        heap = [(r.addr, r.end) for r in self.all_regions()
+                if r.type == 0x05 and r.readable]
+        if not heap:
+            return 0, 0
+        return min(a for a, _ in heap), max(b for _, b in heap)
+
+    def dump_ptr(self, on_block=None, progress=None, stop=None):
+        """0x19 只有 Noexes 有；GDB 后端自己扫一遍（带宽 16 MB/s，所以只扫堆开头）。"""
+        regs = sorted(self.all_regions(), key=lambda r: r.addr)
+        mlo, mhi = self._main_span()
+        hlo, hhi = self._heap_span()
+        # 模拟器的堆是整块预留的（几 GB，大部分是没写过的 0），GDB 带宽只有
+        # 10~16 MB/s，全扫要几分钟；游戏对象都在低地址那头，所以只扫开头这一段。
+        hend = min(hhi, hlo + self.DUMP_HEAP_CAP) if hhi > hlo else 0
+        note = ""
+        if hhi > hend:
+            note = ("堆只扫了前 %.0f MB（共 %.0f MB）"
+                    % ((hend - hlo) / 1048576.0, (hhi - hlo) / 1048576.0))
+        mlo, mhi, hlo, _he, total, rc, extra = scan_ptr_ranges(
+            self.read, regs, mlo, mhi, hlo, hend, on_block, progress, stop)
+        self.last_dump_note = note + ("  " + extra if note and extra else extra)
+        return mlo, mhi, hlo, hhi, total, rc
+
+    # ---------- 映射 ----------
+    def mappings(self):
+        text = self.monitor("mappings") or ""
+        self.maps = []
+        for line in text.splitlines():
+            m = GDB_RANGE_RE.search(line)
+            if m:
+                # eden 给的是闭区间（0x…a000 - 0x…afff），这里存成右开区间
+                self.maps.append((int(m.group(1), 16), int(m.group(2), 16) + 1,
+                                  m.group(3), m.group(4).strip().split()[0]
+                                  if m.group(4).strip() else "-"))
+        return self.maps
+
+    @staticmethod
+    def _type_of(name, perm):
+        if name == "Code":
+            return 0x03
+        if name == "CodeData":
+            return 0x04
+        if name == "Normal":
+            return 0x05
+        if name == "ThreadLocal":
+            return 0x0C
+        if name == "Stack":
+            return 0x13
+        return 0x06                      # Shared / 其它
+
+    def all_regions(self, refresh=False):
+        """refresh=True 时强制重新向 stub 枚举（不然一直用连接时缓存的那份）。"""
+        regs = []
+        for a, b, perm, name in (self.mappings() if refresh
+                                 else (self.maps or self.mappings())):
+            if perm == "Free" or "r" not in perm.lower() or b <= a:
+                continue
+            p = (1 if "r" in perm else 0) | (2 if "w" in perm else 0) | (4 if "x" in perm else 0)
+            regs.append(Region(a, b - a, self._type_of(name, perm), p))
+        regs.sort(key=lambda r: r.addr)
+        return regs
+
+    def _info(self):
+        text = self.monitor("info") or ""
+        self.diag.append(text.strip().splitlines()[0] if text.strip() else "info 无内容")
+        m = re.search(r"Program Id:\s*(?:0x)?([0-9A-Fa-f]+)", text)
+        if m:
+            self.tid = int(m.group(1), 16)
+        m = re.search(r"Process:\s*(?:0x)?([0-9A-Fa-f]+)", text)
+        if m:
+            self.pid = int(m.group(1), 16)
+        m = re.search(r"Heap:\s*(?:0x)?([0-9A-Fa-f]+)\s*-\s*(?:0x)?([0-9A-Fa-f]+)", text)
+        if m:
+            self.heap_addr = int(m.group(1), 16)
+            self.heap_end = int(m.group(2), 16)
+        elif not self.heap_addr:
+            m = re.search(r"Heap:\s*(?:0x)?([0-9A-Fa-f]+)", text)
+            if m:
+                self.heap_addr = int(m.group(1), 16)
+        return text
+
+    def libraries(self):
+        """qXfer:libraries:read —— 有些 GDB Stub（yuzu 系）会给出模块名和基址。
+
+        eden 回的是空表（<library-list></library-list>），所以只能当锦上添花。
+        """
+        out, off = [], 0
+        for _ in range(16):
+            try:
+                r = self.command("qXfer:libraries:read::%x,%x" % (off, 0x2000))
+            except NxError:
+                break
+            if not r:
+                break
+            tag, data = r[0], r[1:]
+            out.append(data)
+            off += len(data)
+            if tag == "l":
+                break
+        mods = []
+        for m in re.finditer(r"<library\b[^>]*>", "".join(out)):
+            tag = m.group(0)
+            name = re.search(r'name="([^"]*)"', tag)
+            addr = re.search(r'addr="(0x[0-9A-Fa-f]+)"', tag)
+            if name and addr:
+                mods.append((name.group(1), int(addr.group(1), 16)))
+        return mods
+
+    def mapped(self, addr, size=1):
+        """addr（到 addr+size）是不是落在已枚举的可读映射里。"""
+        for a, b, perm, _name in (self.maps or []):
+            if perm != "Free" and "r" in perm.lower() and a <= addr and addr + size <= b:
+                return True
+        return False
+
+    # ---------- 等游戏加载 ----------
+    def _pick_main(self):
+        """选主模块，返回 (地址, 名字) 或 None。
+
+        顺序（和 FRLG-test 的模拟器后端一致）：
+          1. qXfer:libraries 里名字带 main 的那一条（有就直接用）
+          2. 否则取地址最低、且不小于 64 KB 的可执行段 —— rtld 只有二三十 KB，跳过它
+             就是主程序（和实机 Noexes 那条 cs[0]=rtld / cs[1]=main 的规则一致）。
+             不能取最大段：SDK / il2cpp 那个库往往比主程序大好几倍。
+        """
+        try:
+            for name, base in self.libraries():
+                if "main" in (name or "").lower():
+                    return base, name
+        except (NxError, OSError):
+            pass
+        code = [r for r in self.mappings()
+                if r[2] != "Free" and "x" in r[2] and r[1] - r[0] >= self.MAIN_MIN]
+        if not code:
+            return None
+        start, stop, _perm, name = min(code, key=lambda r: r[0])
+        return start, "%s %.1f MB" % (name, (stop - start) / 1048576.0)
+
+    def wait_main(self, note=None, timeout=180.0, interval=1.0):
+        """轮询映射，直到出现游戏主模块。"""
+        end = time.time() + timeout
+        last = "还没看到可执行段"
+        while time.time() < end:
+            try:
+                pick = self._pick_main()
+                if pick:
+                    start, info = pick
+                    data, err = self.read(start, 4)
+                    if not err:
+                        self.main_addr = start
+                        if note:
+                            note("主模块已就位：0x%X（%s）" % (start, info))
+                        return start
+                    last = "主模块还读不到"
+                else:
+                    last = "还没看到可执行段"
+                if note:
+                    note("等待游戏加载…（%s）" % last)
+            except NxError as e:
+                last = str(e)[:60]
+            time.sleep(interval)
+        raise NxError("等游戏加载超时（%d 秒，%s）" % (timeout, last))
+
+    # ---------- 给上层用的接口 ----------
+    def prepare(self, resume=True, note=None):
+        self.diag = diag = []
+        self._clear_stale_watch()           # 上次异常退出遗留的观察点（游戏一跑就停）
+        self._continue()                     # 先让停在入口的模拟器跑起来
+        self.wait_main(note=note)
+        diag.append("主模块 0x%X" % self.main_addr)
+        text = self._info()
+        if not self.heap_addr:
+            m = re.search(r"Heap:\s*(?:0x)?([0-9A-Fa-f]+)", text)
+            if m:
+                self.heap_addr = int(m.group(1), 16)
+        diag.append("TID %016X  heap=0x%X" % (self.tid, self.heap_addr))
+        regs = self.all_regions()
+        diag.append("枚举到 %d 段映射" % len(regs))
+        return self.pid, regs
+
+    def build_id(self, start, end, chunk=0x20000, stop=None):
+        """在给定范围里找 GNU build-id note（前 8 字节即可当文件名）"""
+        pat = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+        keep = len(pat) + 20 - 1
+        addr, tail = start, b""
+        while addr < end:
+            if stop and stop():
+                return ""
+            n = min(chunk, end - addr)
+            data, err = self.read(addr, n)
+            buf = tail + (data or b"")
+            i = buf.find(pat)
+            while i >= 0:
+                if i + len(pat) + 20 <= len(buf):
+                    bid = buf[i + len(pat):i + len(pat) + 20]
+                    if any(bid):
+                        return bid.hex().upper()
+                i = buf.find(pat, i + 1)
+            tail = buf[-keep:]
+            addr += n
+        return ""
+
+    # ---------- 与 Nx 同名的方法（实现不同，接口一致）----------
+    def pause(self):
+        """0x03 中断。模拟器会回一个 stop 包，必须把它吃掉（而且可能夹着上一批读的残包，
+        所以要一直读到 stop 包为止），否则后面的 m/M 会整体错位。"""
+        with self.lock:
+            try:
+                self.sock.sendall(b"\x03")
+                old = self.sock.gettimeout()
+                self.sock.settimeout(0.4)
+                end = time.time() + 1.5
+                while time.time() < end:
+                    try:
+                        r = self._read_packet()
+                    except (OSError, NxError):
+                        break
+                    if r[:1] in ("T", "S", "W", "X", "N"):
+                        break
+                try:
+                    self.sock.settimeout(old)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+        self.running = False
+        return 0
+
+    def resume(self):
+        self._continue()
+        return 0
+
+    # ---------- 数据观察点：谁读写了这个地址（模拟器专属，实机 Noexes 没这项能力）
+    @staticmethod
+    def _z_kind(size):
+        return 8 if size >= 8 else (4 if size >= 4 else (2 if size >= 2 else 1))
+
+    def _read_packet_timeout(self, timeout):
+        """等一个包；超时就返回空串（不抛异常）。"""
+        old = self.sock.gettimeout()
+        self.sock.settimeout(timeout)
+        try:
+            return self._read_packet()
+        except OSError:
+            return ""
+        finally:
+            try:
+                self.sock.settimeout(old)
+            except OSError:
+                pass
+
+    def _z_set(self, on):
+        """在目标已暂停时装/拆硬件观察点（Z2 写 / Z3 读）。"""
+        if not self.watch_addr:
+            return
+        k = self._z_kind(self.watch_size)
+        for ch, kind in (("Z3", "r"), ("Z2", "w")):
+            if kind not in self.watch_kind:
+                continue
+            r = self._quiet_command("%s,%x,%d" % (ch if on else ch.lower(),
+                                                 self.watch_addr, k))
+            if on and not r.startswith("OK"):
+                raise NxError("模拟器不支持%s观察点（回包 %r）"
+                              % ("写" if kind == "w" else "读", r[:40]))
+        self._watch_on = on
+
+    def _quiet_command(self, payload, timeout=2.0):
+        self._send(payload)
+        return self._read_packet_timeout(timeout)
+
+    def _stop_regs(self):
+        """停下来时读全部寄存器（aarch64 的 g 包：34×8 字节 + cpsr）。"""
+        r = self._quiet_command("g", timeout=2.0)
+        if not r or not GDB_HEX_RE.match(r) or len(r) < 34 * 16:
+            return {}
+        b = bytes.fromhex(r)
+        out = {}
+        for i in range(31):
+            out["x%d" % i] = struct.unpack_from("<Q", b, i * 8)[0]
+        out["sp"] = struct.unpack_from("<Q", b, 31 * 8)[0]
+        out["pc"] = struct.unpack_from("<Q", b, 32 * 8)[0]
+        if len(b) >= 34 * 8 + 4:
+            out["cpsr"] = struct.unpack_from("<I", b, 33 * 8)[0]
+        return out
+
+    def watch_supported(self):
+        return True
+
+    def watch_start(self, addr, size, kind="w", max_hits=2000):
+        """addr/size：要盯的字节；kind：r / w / rw。后台线程自己跑、自己跳步。"""
+        self.watch_stop()
+        self.watch_addr, self.watch_size = addr, size
+        self.watch_kind, self.watch_max = kind, max_hits
+        self.watch_hits, self.watch_error = [], ""
+        self._watch_prev = b""
+        self._pending = []
+        self._watch_stop.clear()
+        with self.lock:
+            self.sock.sendall(b"\x03")              # 先停下来才能装观察点
+            self._read_packet_timeout(0.6)
+            self._z_set(True)
+        self.watch_running = True
+        self.running = True
+        self._watch_thread = threading.Thread(target=self._watch_loop, daemon=True)
+        self._watch_thread.start()
+        return True
+
+    def _clear_stale_watch(self):
+        """上次异常退出时可能把观察点留在模拟器里（游戏一跑就停）——这里先清掉。"""
+        c = getattr(self, "stale_watch", None)
+        if not c or not isinstance(c, dict) or not c.get("addr"):
+            return
+        try:
+            with self.lock:
+                self.sock.sendall(b"\x03")
+                self._read_packet_timeout(0.3)
+                for size in (1, 2, 4, 8):
+                    for op in ("z2", "z3"):
+                        self._quiet_command("%s,%x,%d" % (op, c["addr"], size),
+                                            timeout=0.8)
+                self._send("c")
+            self.diag.append("清掉了上次遗留的观察点 0x%X" % c["addr"])
+        except (OSError, NxError):
+            pass
+        self.stale_watch = None
+
+    def watch_stop(self):
+        self._watch_stop.set()
+        t = self._watch_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(1.5)
+        self._watch_thread = None
+        self.watch_running = False
+        self._pending = []
+        try:
+            if self._watch_on:
+                with self.lock:
+                    self.sock.sendall(b"\x03")
+                    self._read_packet_timeout(0.6)
+                    self._z_set(False)
+                    self._send("c")
+        except (OSError, NxError):
+            pass
+        self.running = True
+
+    @staticmethod
+    def _pc_of(pkt):
+        """从 stop 包里取 PC（T 包的 0x20 号寄存器）。"""
+        m = re.search(r"(?:^|;)20:([0-9A-Fa-f]+)", pkt or "")
+        return int(m.group(1), 16) if m else 0
+
+    def _skip_to_step_done(self, timeout):
+        """单步期间可能夹着别的线程的 watch 命中：把它们先存起来，直到拿到単步完成的 T。"""
+        end = time.time() + 3.0
+        while time.time() < end:
+            pkt = self._read_packet_timeout(timeout)
+            if not pkt:
+                return ""
+            if pkt.startswith("T"):
+                if "watch:" in pkt:
+                    self._pending.append(pkt)
+                    continue
+                return pkt
+        return ""
+
+    def _step_over(self):
+        """拿掉观察点 → 单步越过这条指令 → 装回去（不然后一步会原地反复命中）。"""
+        if self._watch_on:
+            self._z_set(False)
+        self._send("s")
+        pkt = self._skip_to_step_done(2.0)
+        if not pkt:
+            raise NxError("单步没有回包（模拟器可能停了）")
+        if not self._watch_on and self.watch_addr:
+            self._z_set(True)
+
+    def _watch_loop(self):
+        label = {"r": "读", "w": "写", "rw": "读/写"}.get(self.watch_kind, "写")
+        seen = {}
+        times = []
+        try:
+            with self.lock:
+                self._send("c")                       # 放行；运行中不会有回包
+            while not self._watch_stop.is_set():
+                with self.lock:
+                    if self._pending:
+                        pkt = self._pending.pop(0)
+                    else:
+                        pkt = self._read_packet_timeout(0.25)
+                    if not pkt or not pkt.startswith("T"):
+                        continue
+                    pc = self._pc_of(pkt)
+                    regs = {}
+                    if not pc:                     # 这版 stub 的 watch 包里不带 PC
+                        regs = self._stop_regs()
+                        pc = regs.get("pc", 0)
+                    n_seen = seen.get(pc, 0)
+                    seen[pc] = n_seen + 1
+                    # 同一指令的重复命中只记次数，不每次读指令/内存/栈
+                    rich = (n_seen == 0 or n_seen % 64 == 0)
+                    raw, val, stack = b"", b"", b""
+                    lr = sp = 0
+                    if rich:
+                        if not regs:
+                            regs = self._stop_regs()
+                            pc = regs.get("pc", pc) or pc
+                        d, err = self.read(pc, 4)
+                        if not err:
+                            raw = d
+                        if self.watch_size:
+                            val = self.read(self.watch_addr, self.watch_size)[0] or b""
+                        lr = regs.get("x30", 0)
+                        sp = regs.get("sp", 0)
+                        if sp:
+                            stack = self.read(sp, 0x80)[0] or b""
+                    before, self._watch_prev = self._watch_prev, val
+                    mt = re.search(r"thread:([0-9A-Fa-f]+)", pkt)
+                    self.watch_hits.append({
+                        "n": len(self.watch_hits) + 1,
+                        "time": time.time(),
+                        "kind": label,
+                        "pc": pc,
+                        "insn": disasm_one(raw, pc) if raw else "",
+                        "raw": raw.hex().upper(),
+                        "lr": lr,
+                        "sp": sp,
+                        "regs": {k: v for k, v in regs.items()
+                                 if k.startswith("x") and k != "x30"},
+                        "regs_all": regs,
+                        "stack": stack,
+                        "val": val.hex().upper(),
+                        "before": before.hex().upper(),
+                        "thread": mt.group(1) if mt else "",
+                    })
+                    if len(self.watch_hits) >= self.watch_max:
+                        self.watch_error = "已到 %d 次上限，自动停止" % self.watch_max
+                        break
+                    # 安全阀：命中太密（热点地址）会把模拟器拖死，宁可自动停
+                    times.append(time.time())
+                    if len(times) > 120:
+                        del times[:-120]
+                    if len(times) == 120 and times[-1] - times[0] < 2.0:
+                        self.watch_error = ("命中太快（每秒 60+ 次），已自动停止；"
+                                            "这是热点地址，换个地址或缩小字节范围再试")
+                        break
+                    self._step_over()
+                    self._send("c")
+        except NxError as e:
+            self.watch_error = str(e)
+        except OSError as e:
+            self.watch_error = "连接断开：%s" % e
+        finally:
+            self.watch_running = False
+            self.running = True
+            try:
+                with self.lock:
+                    if self._watch_on:
+                        self._z_set(False)
+                    self._send("c")
+            except (OSError, NxError):
+                pass
+
+    def current_pid(self):
+        return self.pid, 0
+
+    def titleid(self, pid=None):
+        return self.tid, 0
+
+    def attach(self, pid=None):
+        return 0
+
+    def detach(self):
+        return 0
+
+    def attached_pid(self):
+        return self.pid, 0
+
+    def close(self):
+        """关连接前把观察点收掉、告诉 stub 调试器要走了（不然游戏会停在断点上）。"""
+        try:
+            if self.sock:
+                if self._watch_on:
+                    self._watch_stop.set()
+                    try:
+                        with self.lock:
+                            self.sock.sendall(b"\x03")
+                            self._read_packet_timeout(0.4)
+                            self._z_set(False)
+                            self._send("c")
+                    except (OSError, NxError):
+                        pass
+                try:                     # D = detach：stub 会清掉断点/观察点并让游戏继续
+                    self._send("D")
+                    self._read_packet_timeout(0.3)
+                except (OSError, NxError):
+                    pass
+                self.sock.close()
+        except OSError:
+            pass
+        self.sock = None
+
+
+# ====================================================================== 指针对扫描（两个模拟器后端共用）
+def ptr_slot_re(lo, hi):
+    """8 字节对齐、值落在 [lo, hi) 的候选 → (正则, 从槽首到匹配点的偏移)。
+
+    取最高的那个「两端不同的字节」当分界：高位字节固定，那个字节给成字符集，
+    于是堆里绝大多数零页不会匹配，re.finditer 在 C 里跑完整段。
+    """
+    if hi <= lo:
+        return None, 0
+    for k in range(7, -1, -1):
+        a = (lo >> (8 * k)) & 0xFF
+        b = ((hi - 1) >> (8 * k)) & 0xFF
+        if a != b:
+            break
+    else:
+        return None, 0
+    if b - a > 63:
+        return None, 0
+    head = b"(?:" + b"|".join(re.escape(bytes([x]))
+                                 for x in range(a, b + 1)) + b")"
+    top = bytes((lo >> (8 * i)) & 0xFF for i in range(k + 1, 8))
+    return re.compile(head + re.escape(top)), k
+
+
+def ptr_scan_block(data, base, terms, wide, buf):
+    """按 4 MB 小块扫：全零的小块直接跳过（堆里 97% 都是全零）。"""
+    unpack = struct.unpack_from
+    SUB = 0x400000
+    for off0 in range(0, len(data), SUB):
+        part = data[off0:off0 + SUB]
+        if len(part) >= 8 and part.count(0) == len(part):
+            continue
+        pbase = base + off0
+        for lo, hi, rx, span in terms:
+            limit = len(part) - 7
+            if limit <= 0:
+                continue
+            for m in rx.finditer(part, 0, limit):
+                off = m.start() - span
+                if off < 0 or (pbase + off) & 7:
+                    continue
+                v = unpack("<Q", part, off)[0]
+                if lo <= v < hi:
+                    buf.append(pbase + off)
+                    buf.append(v)
+        for lo, hi in wide:
+            for off in range((-pbase) & 7, len(part) - 7, 8):
+                v = unpack("<Q", part, off)[0]
+                if lo <= v < hi:
+                    buf.append(pbase + off)
+                    buf.append(v)
+
+
+def ptr_flush_pairs(buf, phase, on_block):
+    """buf 是 [src, dst, src, dst, ...]，打包成 16 字节一对的块交给上层。"""
+    if not buf:
+        return 0
+    block = struct.pack("<%dQ" % len(buf), *buf)
+    del buf[:]
+    if on_block:
+        on_block(block, phase)
+    return len(block)
+
+
+def scan_ptr_ranges(read, regs, mlo, mhi, hlo, hhi,
+                    on_block=None, progress=None, stop=None):
+    """扫 main + heap，产出和 Noexes 0x19 同口径的「指针对」。
+
+    read(addr, n) -> (bytes, err)。返回 (mlo, mhi, hlo, hhi, total, 0, note)。
+    实机走 Nx.dump_ptr（0x19），两个模拟器后端都走这里。
+    """
+    ranges = [(a, b) for a, b in ((mlo, mhi), (hlo, hhi)) if b > a]
+    terms, wide = [], []
+    for lo, hi in ranges:
+        rx, span = ptr_slot_re(lo, hi)
+        if rx is None:
+            wide.append((lo, hi))
+        else:
+            terms.append((lo, hi, rx, span))
+    note = "有区间太大，退回逐槽扫（会慢）" if wide else ""
+    total = 0
+    aborted = False
+    for phase, (lo, hi) in enumerate(ranges):
+        buf = []
+        for r in regs:
+            if aborted:
+                break
+            a, b = max(r.addr, lo), min(r.end, hi)
+            if b <= a:
+                continue
+            addr = a
+            while addr < b:
+                if stop and stop():
+                    aborted = True
+                    break
+                n = min(0x2000000, b - addr)
+                data, err = read(addr, n)
+                if err or not data:
+                    addr += n
+                    continue
+                ptr_scan_block(data, addr, terms, wide, buf)
+                if len(buf) >= 0x80000:
+                    total += ptr_flush_pairs(buf, phase, on_block)
+                addr += len(data)
+                if progress:
+                    progress(addr - lo, hi - lo, aborted)
+        total += ptr_flush_pairs(buf, phase, on_block)
+        if aborted:
+            break
+    return mlo, mhi, hlo, hhi, total, 0, note
+
+
+# ====================================================================== 模拟器直读（不靠 emuhost）
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = (("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                ("szExeFile", ctypes.c_wchar * 260))
+
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.ReadProcessMemory.argtypes = (wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
+k32.ReadProcessMemory.restype = wt.BOOL
+k32.WriteProcessMemory.argtypes = (wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
+k32.WriteProcessMemory.restype = wt.BOOL
+k32.OpenProcess.restype = wt.HANDLE
+k32.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+
+# ---------- 剪贴板：Tk 的 clipboard_append 在进程退出后会丢，这里写系统剪贴板
+k32.GlobalAlloc.restype = ctypes.c_void_p
+k32.GlobalAlloc.argtypes = (wt.UINT, ctypes.c_size_t)
+k32.GlobalLock.restype = ctypes.c_void_p
+k32.GlobalLock.argtypes = (ctypes.c_void_p,)
+k32.GlobalUnlock.argtypes = (ctypes.c_void_p,)
+k32.GlobalFree.argtypes = (ctypes.c_void_p,)
+u32 = ctypes.WinDLL("user32", use_last_error=True)
+u32.OpenClipboard.argtypes = (ctypes.c_void_p,)
+u32.OpenClipboard.restype = wt.BOOL
+u32.EmptyClipboard.restype = wt.BOOL
+u32.SetClipboardData.restype = ctypes.c_void_p
+u32.SetClipboardData.argtypes = (wt.UINT, ctypes.c_void_p)
+u32.CloseClipboard.restype = wt.BOOL
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+
+def disasm_all(data, addr):
+    """反汇编成 [(地址, 4 字节, 助记符, 操作数)]。"""
+    global _CS
+    out = []
+    if not data:
+        return out
+    if capstone is None:
+        for off in range(0, len(data) - 3, 4):
+            raw = data[off:off + 4]
+            out.append((addr + off, raw, raw.hex().upper(), ""))
+        return out
+    if _CS is None:
+        _CS = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    for ins in _CS.disasm(bytes(data), addr):
+        out.append((ins.address, ins.bytes, ins.mnemonic, ins.op_str))
+    return out
+
+
+def copy_to_clipboard(text):
+    """把文字写进 Windows 剪贴板（CF_UNICODETEXT）。返回是否成功。
+
+    Tk 的 clipboard_append 只是放进 Tk 自己的队列，进程一退内容就没了；
+    这里直接调系统 API，关掉客户端也能粘。
+    """
+    data = str(text)
+    if not data:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(data)
+        size = ctypes.sizeof(buf)
+        opened = False
+        for _ in range(10):                 # 剪贴板偶尔被其它程序占着，重试一下
+            if u32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.02)
+        if not opened:
+            return False
+        try:
+            u32.EmptyClipboard()
+            h = k32.GlobalAlloc(GMEM_MOVEABLE, size)
+            if not h:
+                return False
+            p = k32.GlobalLock(h)
+            if not p:
+                k32.GlobalFree(h)
+                return False
+            ctypes.memmove(p, buf, size)
+            k32.GlobalUnlock(h)
+            if not u32.SetClipboardData(CF_UNICODETEXT, h):
+                k32.GlobalFree(h)      # 移交失败才自己释放
+                return False
+        finally:
+            u32.CloseClipboard()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def find_process(*names):
+    """按 exe 名找进程（Task Manager 里那个名字），返回 (pid, exe) 或 (0, "")。"""
+    TH32CS_SNAPPROCESS = 0x2
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == wt.HANDLE(-1).value:
+        return 0, ""
+    entry = _PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+    want = [n.lower() for n in names]
+    found = (0, "")
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            exe = entry.szExeFile
+            low = exe.lower()
+            if low in want or (not found[0] and any(low.startswith(w.split(".")[0])
+                                                    for w in want)):
+                found = (entry.th32ProcessID, exe)
+                if low in want:
+                    break
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return found
+
+
+class FastNx(GdbNx):
+    """模拟器直连：控制走 GDB Stub，内存走 “内存镜像” + ReadProcessMemory。
+
+    emuhost 之所以快就是因为它这么干（它在模拟器进程里维护一份完整的内存镜像，
+    再把它映射到自己的地址空间）。我们不需要它：
+      monitor get fastmem → 镜像在模拟器进程里的宿主地址
+      ReadProcessMemory(模拟器, 宿主地址 + guest地址) → 实测 2.5 GB/s（GDB 是 16 MB/s）
+    写代码（可执行段）仍然走 GDB 的 M 包，模拟器才会丢掉那段指令的翻译；
+    写普通内存直接 WriteProcessMemory。watch / 钩子后面也在这里加（Z2/Z3 + g）。
+    """
+
+    is_emu = True
+    kind_name = "模拟器·直读"
+    PROC_NAMES = ("eden.exe", "yuzu.exe", "lichii.exe", "eglantine.exe",
+                  "ryujinx.exe", "sudachi.exe", "suyu.exe")
+    CHUNK = 0x2000000            # 搜索时一块 32 MB
+    MAX_HITS = 300000            # 候选上限（再多 UI 也翻不完）
+
+    def __init__(self, host="127.0.0.1", port=GdbNx.GDB_PORT, timeout=8.0):
+        GdbNx.__init__(self, host, port, timeout)
+        self.main_size = 0
+        self.last_dump_note = ""
+        self.last_search_note = ""
+        self.host_base = 0
+        self.guest_size = 1 << 39
+        self.hproc = None
+        self.pid_host = 0
+        self.proc_name = ""
+        self._code = []
+        try:
+            self._open_mirror()
+        except NxError:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            raise
+
+    # ---------- 镜像
+    def _open_mirror(self):
+        text = self.monitor("get fastmem") or self.monitor("fastmem")
+        m = re.search(r"(?:0x)?([0-9A-Fa-f]{6,})\s*-\s*(?:0x)?([0-9A-Fa-f]{6,})", text)
+        if not m:
+            raise NxError("模拟器不支持 fastmem（拿不到内存镜像地址）：\n%s"
+                          % (text.strip()[:200] or "没有回包"))
+        self.host_base = int(m.group(1), 16)
+        self.guest_size = int(m.group(2), 16) - self.host_base
+        pid, exe = find_process(*self.PROC_NAMES)
+        if not pid:
+            raise NxError("找不到模拟器进程（%s）—— 直读需要打开模拟器的进程"
+                          % " / ".join(self.PROC_NAMES[:3]))
+        h = k32.OpenProcess(0x0400 | 0x0010 | 0x0020 | 0x0008, False, pid)
+        if not h:
+            raise NxError("OpenProcess(%s, pid=%d) 失败：%d\n\n"
+                          "如果模拟器以管理员运行，这个工具也要用管理员运行"
+                          % (exe, pid, ctypes.get_last_error()))
+        self.hproc, self.pid_host, self.proc_name = h, pid, exe
+
+    def _rpm(self, addr, n):
+        if not self.hproc or n <= 0 or addr < 0 or addr + n > self.guest_size:
+            return None
+        # 每个线程一份可复用缓冲：避免每次 32 MB 重新分配 + 清零
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = self._tls = threading.local()
+        buf = getattr(tls, "buf", None)
+        if buf is None or len(buf) < n:
+            buf = ctypes.create_string_buffer(max(n, 0x400000))
+            tls.buf = buf
+        got = ctypes.c_size_t()
+        ok = k32.ReadProcessMemory(self.hproc, ctypes.c_void_p(self.host_base + addr),
+                                   buf, n, ctypes.byref(got))
+        if not ok or got.value != n:
+            return None
+        return buf.raw[:n]
+
+    def _read_range(self, addr, n):
+        """先整块 RPM；失败就二分——已提交的部分照样快读，只有真读不到的 64 KB 块才走 GDB。
+
+        实测堆里有 192 MB 属于「镜像只提交了一部分」的段（段里有 26% 的页没映射），
+        整块失败就整块退 GDB 的话，这 192 MB 会拖掉 6 秒多。
+        结果直接填进一个 bytearray，不再一层层 a + b 复制（那样会多拷好几倍）。
+        """
+        out = bytearray(n)
+        if not self._fill_range(addr, n, out, 0):
+            return None
+        return bytes(out)
+
+    def _fill_range(self, addr, n, out, off):
+        data = self._rpm(addr, n)
+        if data is not None:
+            out[off:off + n] = data
+            return True
+        if n <= 0x10000:
+            d, err = GdbNx.read(self, addr, n)
+            if err or len(d) != n:
+                return False
+            out[off:off + n] = d
+            return True
+        half = n // 2
+        if not self._fill_range(addr, half, out, off):
+            return False
+        return self._fill_range(addr + half, n - half, out, off + half)
+
+    def read(self, addr, size, strict=False):
+        if size <= self.CHUNK * 4:              # 常见情况：一次就完，不额外拷贝
+            data = self._read_range(addr, size)
+            if data is not None:
+                return data, 0
+            if getattr(self, "watch_running", False):
+                return b"", 1        # 观察中别去抢 GDB 的包，不然两边的包会串
+            d, err = GdbNx.read(self, addr, size, strict)
+            return d, err
+        out = bytearray()
+        while len(out) < size:
+            n = min(self.CHUNK * 4, size - len(out))
+            data = self._read_range(addr + len(out), n)
+            if data is None:
+                return bytes(out), 1
+            out += data
+        return bytes(out), 0
+
+    def _in_code(self, addr, size):
+        for a, b in self._code:
+            if addr < b and a < addr + size:
+                return True
+        return False
+
+    def write(self, addr, data):
+        data = bytes(data)
+        if not self.hproc or self._in_code(addr, len(data)):
+            return GdbNx.write(self, addr, data)    # 代码：必须走 GDB，否则翻译缓存不刷新
+        off = 0
+        while off < len(data):
+            part = data[off:off + 0x400000]
+            buf = ctypes.create_string_buffer(part, len(part))
+            wrote = ctypes.c_size_t()
+            ok = k32.WriteProcessMemory(self.hproc,
+                                        ctypes.c_void_p(self.host_base + addr + off),
+                                        buf, len(part), ctypes.byref(wrote))
+            if not ok or wrote.value != len(part):
+                return GdbNx.write(self, addr + off, data[off:])
+            off += len(part)
+        return 0
+
+    def poke(self, addr, value, size):
+        fmt = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}[size]
+        self.write(addr, struct.pack(fmt, value & ((1 << (size * 8)) - 1)))
+        return 0
+
+    def read_spans(self, addrs, size, window=0x1000, progress=None):
+        out = {}
+        pending = sorted(set(addrs))
+        i = 0
+        while i < len(pending):
+            lo = pending[i]
+            j = i + 1
+            while j < len(pending) and pending[j] + size - lo <= window:
+                j += 1
+            span = pending[j - 1] + size - lo
+            data = self._rpm(lo, span)
+            if data is None:
+                for a in pending[i:j]:
+                    d = self._rpm(a, size)
+                    out[a] = d
+            else:
+                for a in pending[i:j]:
+                    off = a - lo
+                    out[a] = data[off:off + size] if off + size <= len(data) else None
+            i = j
+            if progress:
+                progress(i, len(pending))
+        return out
+
+    def prepare(self, resume=True, note=None):
+        pid, regs = GdbNx.prepare(self, resume=resume, note=note)
+        # 刚放行的游戏还在加载（着色器等），映射会一段段多出来，
+        # 这里等到连续几次数量不变再用，免得用户还得重连一次才看到全部映射
+        last, stable = -1, 0
+        end = time.time() + 12.0
+        while time.time() < end:
+            regs = self.all_regions(refresh=True)
+            if len(regs) == last:
+                stable += 1
+                if stable >= 3:
+                    break
+            else:
+                stable, last = 0, len(regs)
+            if note:
+                note("等待游戏加载完…（映射 %d 段）" % len(regs))
+            time.sleep(0.6)
+        self._code = [(r.addr, r.end) for r in regs if r.perm & 4]
+        m = self.main_addr
+        nxt = [r.addr for r in regs if r.addr > m and (r.perm & 4)]
+        if nxt:                       # 下一个可执行段 = 别的模块，main 到此为止
+            self.main_size = min(nxt) - m
+        else:
+            end = m
+            for r in regs:
+                if r.addr <= end < r.end:
+                    end = max(end, r.end)
+            self.main_size = max(0, end - m)
+        self.diag.append("直读镜像 0x%X（%s pid %d）"
+                         % (self.host_base, self.proc_name, self.pid_host))
+        return pid, regs
+
+    def close(self):
+        try:
+            if self.hproc:
+                k32.CloseHandle(self.hproc)
+        except OSError:
+            pass
+        self.hproc = None
+        GdbNx.close(self)
+
+    # ---------- 指针对（和 GDB 后端共用 scan_ptr_ranges，只是读得快）
+    def dump_ptr(self, on_block=None, progress=None, stop=None):
+        regs = sorted(self.all_regions(), key=lambda r: r.addr)
+        mlo, mhi = self.main_addr, self.main_addr + self.main_size
+        hlo, hhi = self.heap_addr, self.heap_end
+        mlo, mhi, hlo, hhi, total, rc, note = scan_ptr_ranges(
+            self.read, regs, mlo, mhi, hlo, hhi, on_block, progress, stop)
+        self.last_dump_note = note
+        return mlo, mhi, hlo, hhi, total, rc
+
+    # ---------- 值搜索（本地扫，字节级 find / 前缀正则）
+    @staticmethod
+    def _match(v, cond, value, value2):
+        if cond == C_EQ:
+            return v == value
+        if cond == C_NE:
+            return v != value
+        if cond == C_GT:
+            return v > value
+        if cond == C_GE:
+            return v >= value
+        if cond == C_LT:
+            return v < value
+        if cond == C_LE:
+            return v <= value
+        return min(value, value2) <= v <= max(value, value2)
+
+    @staticmethod
+    def _range_re(size, lo, hi):
+        """[lo, hi] 的候选前缀正则（小端）+ 槽内偏移；太宽就返回 None（慢慢扫）。"""
+        if hi < lo:
+            return None, 0
+        k = None
+        for i in range(size - 1, -1, -1):
+            if ((lo >> (8 * i)) & 0xFF) != ((hi >> (8 * i)) & 0xFF):
+                k = i
+                break
+        if k is None:                      # 就一个值
+            return re.compile(re.escape(pack(lo, size))), 0
+        a = (lo >> (8 * k)) & 0xFF
+        b = (hi >> (8 * k)) & 0xFF
+        if b - a > 63 or size - k < 2:
+            return None, 0
+        head = b"(?:" + b"|".join(re.escape(bytes([x])) for x in range(a, b + 1)) + b")"
+        top = bytes((lo >> (8 * i)) & 0xFF for i in range(k + 1, size))
+        return re.compile(head + re.escape(top)), k
+
+    def search_first(self, size, value, cond, value2=None, fkind=False,
+                     stop=None, progress=None, align=True):
+        regs = [r for r in self.all_regions() if r.readable and (r.perm & 3) == 3]
+        windows = merge_ranges([(r.addr, r.end) for r in regs])
+        total = sum(b - a for a, b in windows)
+        step = size if align else 1
+        rx = span = None
+        if cond in (C_BTW, C_GT, C_GE, C_LT, C_LE) and not fkind:
+            top = (1 << (8 * size)) - 1
+            if cond == C_BTW:
+                lo, hi = min(value, value2), max(value, value2)
+            elif cond == C_GT:
+                lo, hi = value + 1, top
+            elif cond == C_GE:
+                lo, hi = value, top
+            elif cond == C_LT:
+                lo, hi = 0, value - 1
+            else:
+                lo, hi = 0, value
+            lo, hi = max(0, lo), min(top, hi)
+            if hi < lo:
+                self.last_search_note = "范围为空"
+                return [], {}
+            rx, span = self._range_re(size, lo, hi)
+        elif cond in (C_BTW, C_GT, C_GE, C_LT, C_LE):
+            raise NxError("模拟器直读下浮点只支持「等于」（其他条件请先等于再「再次筛选」）")
+        if cond == C_NE:
+            rx = None                       # 不等于：只能逐槽
+        slow = rx is None and cond != C_EQ
+        # 全零块能不能跳过，跟着条件走
+        if cond == C_EQ:
+            skip_zero = value != 0
+        elif cond == C_NE:
+            skip_zero = value == 0
+        elif cond == C_GT:
+            skip_zero = value >= 0
+        elif cond == C_GE:
+            skip_zero = value > 0
+        elif cond == C_LT:
+            skip_zero = value <= 0
+        elif cond == C_LE:
+            skip_zero = False
+        else:                                  # 介于
+            skip_zero = min(value, value2) > 0
+        hits, vals = [], {}
+        done = 0
+        t0 = time.time()
+        for a, b in windows:
+            addr = a
+            while addr < b:
+                if stop and stop():
+                    b = addr
+                    break
+                n = min(self.CHUNK, b - addr)
+                data = self._rpm(addr, n)
+                if data is None:
+                    addr += n
+                    done += n
+                    continue
+                if skip_zero and data.count(0) == len(data):
+                    addr += n
+                    done += n
+                    continue
+                if cond == C_EQ:
+                    needle = pack_val(value, size, fkind)
+                SUB = 0x400000
+                for off0 in range(0, len(data), SUB):
+                    part = data[off0:off0 + SUB]
+                    pbase = addr + off0
+                    if skip_zero and len(part) >= 8 and part.count(0) == len(part):
+                        continue
+                    if cond == C_EQ:
+                        i = part.find(needle)
+                        while i >= 0:
+                            if (pbase + i) % step == 0:
+                                hits.append(pbase + i)
+                                vals[pbase + i] = part[i:i + size]
+                                if len(hits) >= self.MAX_HITS:
+                                    break
+                            i = part.find(needle, i + 1)
+                    elif rx is not None:
+                        for m in rx.finditer(part, 0, len(part) - size + 1):
+                            off = m.start() - span
+                            if off < 0 or (pbase + off) % step:
+                                continue
+                            v = unpack_val(part[off:off + size], size, fkind)
+                            if self._match(v, cond, value, value2):
+                                hits.append(pbase + off)
+                                vals[pbase + off] = part[off:off + size]
+                                if len(hits) >= self.MAX_HITS:
+                                    break
+                    else:
+                        for off in range((-pbase) % step, len(part) - size + 1, step):
+                            v = unpack_val(part[off:off + size], size, fkind)
+                            if self._match(v, cond, value, value2):
+                                hits.append(pbase + off)
+                                vals[pbase + off] = part[off:off + size]
+                                if len(hits) >= self.MAX_HITS:
+                                    break
+                    if len(hits) >= self.MAX_HITS:
+                        break
+                if len(hits) >= self.MAX_HITS:
+                    self.last_search_note = "已达 %d 条上限，请再筛一次" % self.MAX_HITS
+                    break
+                addr += len(data)
+                done += len(data)
+                if progress:
+                    progress(done, max(total, 1), len(hits))
+            if len(hits) >= self.MAX_HITS or (stop and stop()):
+                break
+        sec = time.time() - t0
+        note = "扫了 %.0f MB，%.1f 秒%s" % (done / 1048576.0, sec,
+                                       "（逐槽慢速）" if slow and not hits is None else "")
+        if slow:
+            note += "（这个条件没法预筛）"
+        self.last_search_note = note
+        return hits, vals
+
+
 # ====================================================================== 搜索
 def iter_blocks(n, a, b, stop=None):
     """按块读 [a, b)：正常 1 MB 一块，碰到读不到的页就降到 4 KB 摸清楚再跳过。
@@ -897,12 +2275,12 @@ def chain_text(base, offs, region="main"):
 
 
 def ptr_last_for(rng):
-    """从 main 进堆那一跳的偏移上限：跟着范围走（范围/32）。
+    """从 main 进堆那一跳的偏移上限：跟着范围走，但最小 0x100。
 
-    小范围 0x2000 得到 0x100（Breeze 的 last_range 默认值），
-    范围放大时自动放宽，不需要用户填。
+    0x100 就是 Breeze 的 last_range 默认值（它和 max offset 是两个独立参数）：
+    范围设成 800 这种小时，末段不会跟着降到 0x40，不然最后一跳稍大一点的链就被漏掉。
     """
-    return max(0x40, rng // 0x20)
+    return max(PTR_LAST, rng // 0x20)
 
 
 def chain_key(base, offs):
@@ -1658,6 +3036,446 @@ class CheatDialog(object):
         self._preview()
 
 
+# ---------- 空闲寄存器分析（搬自 Breeze Studio 的 free_regs.py）
+PURE_DEST = set("""
+mov movz movn mvn add adds sub subs neg negs mul madd msub mneg smull umull smulh umulh smaddl umaddl
+smsubl umsubl smnegl umnegl sdiv udiv and ands orr orn eor eon bic bics lsl lsr asr ror lslv lsrv asrv rorv
+ubfx sbfx ubfiz sbfiz ubfm sbfm sxtb sxth sxtw uxtb uxth uxtw extr clz cls rbit rev rev16 rev32
+csel csinc csinv csneg cset csetm cinc cinv cneg adr adrp
+ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh ldursb ldursh ldursw
+fcvtzs fcvtzu fcvtas fcvtau fcvtms fcvtmu fcvtns fcvtnu fcvtps fcvtpu umov smov fmov
+""".split())
+PURE_DEST_2 = {"ldp", "ldpsw"}
+FLAG_WRITE = set("cmp cmn tst adds subs negs ands bics fcmp fcmpe".split())
+FLAG_READ = set("""csel csinc csinv csneg cset csetm cinc cinv cneg adc adcs sbc sbcs ngc ngcs
+ccmp ccmn fccmp fccmpe fcsel mrs msr cfinv axflag xaflag rmif setf8 setf16""".split())
+CALL_NAME = {"bl", "blr", "blraa", "blraaz", "blrab", "blrabz"}
+RETURN_NAME = {"ret", "retaa", "retab"}
+COND_NAME = {"cbz", "cbnz", "tbz", "tbnz"}
+STOP_NAME = {"br", "braa", "braaz", "brab", "brabz", "svc", "brk", "hvc", "smc", "udf",
+             "eret", "drps", "hlt"}
+NEVER_REGS = {18, 29, 30}
+REG_RE = re.compile(r"(?<![A-Za-z0-9_.])([xw])(\d{1,2})(?![A-Za-z0-9_])")
+FR_OVER, FR_CONV, FR_USED = 0, 1, 2
+
+
+def _regs_in(text):
+    return {int(n) for _k, n in REG_RE.findall(text) if int(n) <= 30}
+
+
+def _reg_effects(mnem, ops):
+    mnem = mnem.lower()
+    ops = (ops or "").lower()
+    parts = [p.strip() for p in ops.split(",")]
+    written = set()
+    rest = ops
+    take = 2 if mnem in PURE_DEST_2 else (1 if mnem in PURE_DEST else 0)
+    if take and len(parts) > take:
+        heads = parts[:take]
+        if all(REG_RE.fullmatch(h) for h in heads):
+            written = {int(REG_RE.fullmatch(h).group(2)) for h in heads}
+            rest = ",".join(parts[take:])
+    read = _regs_in(rest)
+    if "1716" in mnem:
+        read |= {16, 17}
+    written -= read
+    flag_read = mnem in FLAG_READ or mnem.startswith("b.")
+    flag_write = mnem in FLAG_WRITE and not flag_read
+    return read, written, flag_read, flag_write
+
+
+class FreeRegs(object):
+    """哪些寄存器在这个位置可以随便用（不用保存）。"""
+
+    def __init__(self, state, flags, steps, complete):
+        self.overwritten = sorted(r for r, s in state.items() if s == FR_OVER)
+        self.by_convention = sorted(r for r, s in state.items() if s == FR_CONV)
+        self.flags = flags
+        self.steps = steps
+        self.complete = complete
+
+    @property
+    def free(self):
+        return sorted(self.overwritten + self.by_convention)
+
+    def comment(self, mark="//"):
+        names = lambda rs: " ".join("x%d" % r for r in rs)
+        out = []
+        if self.overwritten:
+            out.append("%s 空闲（游戏自己会先写后读）：%s" % (mark, names(self.overwritten)))
+        if self.by_convention:
+            out.append("%s 空闲（下次调用/返回前不会读，或函数开头）：%s"
+                       % (mark, names(self.by_convention)))
+        if not self.free:
+            out.append("%s 这里没有空闲寄存器：用到哪个就自己存" % mark)
+        out.append("%s 标志位（cmp/tst/adds 那些）：%s"
+                   % (mark, "可以改" if self.flags != FR_USED
+                      else "原指令前在用，别改"))
+        return out
+
+
+def _special_disasm(word):
+    """老 capstone 不认识的 PAC / LSE 原子指令（和 Breeze 一样自己解）。"""
+    if word in (0xD65F0BFF, 0xD65F0FFF):
+        return "retab", ""
+    if (word & 0xFFFFF81F) == 0xD63F081F or (word & 0xFFFFF800) == 0xD73F0800:
+        return "blraa", "x%d, x%d" % ((word >> 5) & 31, (word & 31) if (word >> 24) & 1 else 31)
+    if (word & 0xFFFFF81F) == 0xD61F081F or (word & 0xFFFFF800) == 0xD71F0800:
+        return "braa", ""
+    if (word & 0x3F200C00) == 0x38200000:
+        return "ldr", "x%d, [x%d], x%d" % (word & 31, (word >> 5) & 31, (word >> 16) & 31)
+    if (word & 0x3FA07C00) == 0x08A07C00 or (word & 0xBFA07C00) == 0x08207C00:
+        pair = 0 if word & 0x00800000 else 1
+        s_, t_ = (word >> 16) & 31, word & 31
+        return "cas", "x%d, x%d, x%d, x%d, [x%d]" % (s_, s_ + pair, t_, t_ + pair,
+                                                       (word >> 5) & 31)
+    if (word & 0xFF200400) == 0xF8200400:
+        return "ldr", "x%d, [x%d]" % (word & 31, (word >> 5) & 31)
+    return None
+
+
+ENTRY_WORDS = {0xD503233F, 0xD503237F, 0xD503245F, 0xD50324DF}
+
+
+def disasm_word(word, rva):
+    """(mnemonic, 操作数) 或 None。"""
+    global _CS
+    if capstone is None:
+        return None
+    if _CS is None:
+        _CS = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    for ins in _CS.disasm(struct.pack("<I", word), rva):
+        return ins.mnemonic, ins.op_str
+    return None
+
+
+def free_registers(read_word, rva, budget=600, max_forks=24, first_word=0, entry=False):
+    """沿每条路径看：寄存器在“被读”之前先被写，就算空闲。搬自 Breeze。"""
+    wanted = [r for r in range(31) if r not in NEVER_REGS]
+    total = {r: FR_OVER for r in wanted}
+    total_flags = [FR_OVER]
+    steps = [0]
+    complete = [True]
+
+    def join(state, flags):
+        for r in wanted:
+            total[r] = max(total[r], state.get(r, FR_USED))
+        total_flags[0] = max(total_flags[0], flags)
+
+    def end(state, flags, low, callee, flag_verdict):
+        for r in wanted:
+            if r not in state:
+                state[r] = FR_USED if r <= 8 else (low if r <= 17 else callee)
+        join(state, flag_verdict if flags is None else flags)
+
+    def walk(at, state, flags, seen, forks):
+        while True:
+            if len(state) == len(wanted) and flags is not None:
+                return join(state, flags)
+            if at in seen:
+                return
+            seen = seen | {at}
+            steps[0] += 1
+            word = first_word if at == rva and first_word else read_word(at)
+            ins = (_special_disasm(word) or disasm_word(word, at)) if word is not None else None
+            if steps[0] > budget or ins is None:
+                complete[0] = complete[0] and ins is not None
+                return end(state, flags, FR_USED, FR_USED, FR_USED)
+            mnem, ops = ins[0].lower(), ins[1]
+            read, written, flag_read, flag_write = _reg_effects(mnem, ops)
+            for r in read:
+                if r in total and r not in state:
+                    state[r] = FR_USED
+            if flag_read and flags is None:
+                flags = FR_USED
+            if mnem in RETURN_NAME:
+                return end(state, flags, FR_CONV, FR_USED, FR_CONV)
+            if mnem in STOP_NAME:
+                return end(state, flags, FR_USED, FR_USED, FR_USED)
+            if mnem in CALL_NAME:
+                for r in wanted:
+                    if r not in state and r <= 17:
+                        state[r] = FR_USED if r <= 8 else FR_CONV
+                if flags is None:
+                    flags = FR_CONV
+                at += 4
+                continue
+            for r in written:
+                if r in total and r not in state:
+                    state[r] = FR_OVER
+            if flag_write and flags is None:
+                flags = FR_OVER
+            target = None
+            if mnem == "b" or mnem.startswith("b.") or mnem in COND_NAME:
+                m = re.search(r"#(-?0x[0-9a-f]+|-?\d+)\s*$", ops.lower())
+                if m is None:
+                    return end(state, flags, FR_USED, FR_USED, FR_USED)
+                target = int(m.group(1), 0)
+            if mnem == "b":
+                at = target
+                continue
+            if target is not None:
+                if forks >= max_forks:
+                    complete[0] = False
+                    return end(state, flags, FR_USED, FR_USED, FR_USED)
+                walk(target, dict(state), flags, seen, forks + 1)
+            at += 4
+
+    walk(rva, {}, None, frozenset(), 0)
+    first = first_word or read_word(rva)
+    if entry or (first in ENTRY_WORDS):
+        for r in range(9, 18):
+            if total[r] == FR_USED:
+                total[r] = FR_CONV
+        total_flags[0] = min(total_flags[0], FR_CONV)
+    return FreeRegs({r: s for r, s in total.items() if s != FR_USED},
+                    total_flags[0], steps[0], complete[0])
+
+
+# ====================================================================== ASM 钩子（照 Breeze 的 Hook here）
+HOOK_SAVE = """sub    sp, sp, #0x60
+stp    x0, x1, [sp, #0x00]
+stp    x2, x3, [sp, #0x10]
+stp    x4, x5, [sp, #0x20]
+stp    x6, x7, [sp, #0x30]
+mrs    x0, nzcv
+str    x0, [sp, #0x40]"""
+
+HOOK_RESTORE = """ldr    x0, [sp, #0x40]
+msr    nzcv, x0
+ldp    x6, x7, [sp, #0x30]
+ldp    x4, x5, [sp, #0x20]
+ldp    x2, x3, [sp, #0x10]
+ldp    x0, x1, [sp, #0x00]
+add    sp, sp, #0x60"""
+
+
+def _ks():
+    if keystone is None:
+        raise NxError("没装 keystone-engine，做不了钩子（pip install keystone-engine）")
+    return keystone.Ks(keystone.KS_ARCH_ARM64, keystone.KS_MODE_LITTLE_ENDIAN)
+
+
+def hook_cheat_words(at, word):
+    """Breeze 的 [code] 存法：04000000 高字节 低 32 位 值。"""
+    return "%08X %08X %08X" % (0x04000000 | ((at >> 32) & 0xFF), at & 0xFFFFFFFF, word)
+
+
+class HookPlan(object):
+    """一个钩子的计划：原指令、cave 地址、模板、汇编、金手印。"""
+
+    def __init__(self, main, rva, word, cave, cave_end, insn="", free=None):
+        self.main, self.rva, self.word = main, rva, word
+        self.cave, self.cave_end = cave, cave_end
+        self.free = free
+        # 汇编器里一律用 main+偏移（和 Breeze 一致），不然 b code1+4 会算出十万八千里
+        self.cave_rva = cave - main
+        self.cave_end_rva = cave_end - main
+        self.insn = insn
+        self.branch = 0x14000000 | (((self.cave_rva - rva) >> 2) & 0x3FFFFFF)
+
+    def original_line(self):
+        """原指令放进 cave 里跑：位置无关的写成指令，否则写 .word。"""
+        if not self.insn:
+            return ".word 0x%08X" % self.word
+        try:
+            enc, _ = _ks().asm(self.insn, self.cave_rva)
+            if bytes(enc or b"") == struct.pack("<I", self.word):
+                return self.insn
+        except Exception:                     # noqa: BLE001
+            pass
+        return ".word 0x%08X   // %s" % (self.word, self.insn)
+
+    def template(self, minimal=False):
+        if minimal:
+            if self.free is not None and self.free.free:
+                names = " ".join("x%d" % r for r in self.free.free)
+            else:
+                names = "无"
+            flag = ("可改" if self.free is not None and self.free.flags != FR_USED
+                    else "在用")
+            head = ["// 精简模板   空闲：%s   标志位：%s%s"
+                    % (names, flag,
+                       "  （有分叉没追完）"
+                       if self.free is not None and not self.free.complete else "")]
+            return "\n".join(head + [
+                "",
+                "// 你的代码写在这里",
+                "",
+                self.original_line(),
+                "b code1+4",
+            ])
+        return "\n".join([
+            "// M+%X  %s" % (self.rva, self.insn or ".word 0x%08X" % self.word),
+            "// 下面是你自己的代码：可以改 x0..x7 / sp 以上的值，不能改 x8 以上",
+            "// 写数例子：mov w8, #999 / str w8, [x19, #0x1234]",
+            "",
+            HOOK_SAVE,
+            "",
+            "// 你的代码写在这里",
+            "",
+            HOOK_RESTORE,
+            "",
+            self.original_line(),
+            "b code1+4",
+        ])
+
+    def assemble(self, script):
+        # keystone 只吃 ASCII，中文注释先剔掉（显示用的模板不受影响）
+        clean = "".join(c if ord(c) < 128 else "" for c in script)
+        src = "code1 = 0x%X\ncave_start = 0x%X\n%s\n" % (self.rva, self.cave_rva, clean)
+        try:
+            enc, _n = _ks().asm(src, self.cave_rva)
+        except Exception as e:                # noqa: BLE001
+            raise NxError("汇编失败：%s" % e)
+        code = bytes(enc or b"")
+        if not code or len(code) % 4:
+            raise NxError("这段脚本汇编出来是空的")
+        if self.cave_rva + len(code) > self.cave_end_rva:
+            raise NxError("cave 不够放：需要 %d 字节，只剩 %d"
+                          % (len(code), self.cave_end_rva - self.cave_rva))
+        words = list(struct.unpack("<%dI" % (len(code) // 4), code))
+        return words, code
+
+    def cheat_text(self, name, words):
+        lines = ["[%s]" % name,
+                 hook_cheat_words(self.rva, self.word),        # 关掉时恢复的原指令
+                 hook_cheat_words(self.rva, self.branch)]      # 入口：b cave
+        for i, w in enumerate(words):
+            lines.append(hook_cheat_words(self.cave_rva + 4 * i, w))
+        if sum(len(l.split()) for l in lines[1:]) > 256:
+            raise NxError("金手指超过 256 个字，cave 太长了")
+        return "\n".join(lines)
+
+
+class HookDialog(object):
+    """钩子对话框：脚本 / 汇编预览 / 写入内存 / 加入金手指。"""
+
+    def __init__(self, app, plan):
+        self.app = app
+        self.plan = plan
+        self.win = tk.Toplevel(app.root)
+        self.win.title("做 ASM 钩子 — M+%X" % plan.rva)
+        self.win.geometry("860x640")
+        top = ttk.Frame(self.win)
+        top.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(top, text="名称").pack(side="left")
+        self.name = ttk.Entry(top, width=34)
+        self.name.insert(0, "asm M+%X" % plan.rva)
+        self.name.pack(side="left", padx=(4, 12))
+        self.minimal = tk.BooleanVar(value=True)
+        cb = ttk.Checkbutton(top, text="精简模板",
+                             variable=self.minimal, command=self._regen)
+        cb.pack(side="left", padx=(0, 12))
+        Tip(cb, "勾上（默认）：不存/不恢复寄存器，顶部会列出这个位置能随便用的寄存器（Breeze 的做法）；\n"
+                "取消：一律保存 x0~x7 + nzcv，更安全但 cave 大 64 字节")
+        ttk.Label(top, text="入口 M+%X    cave M+%X" % (plan.rva, plan.cave),
+                  foreground="#6b7684").pack(side="left")
+
+        self.script = tk.Text(self.win, wrap="none", font=MONO, height=19, undo=True)
+        self.script.pack(fill="both", expand=True, padx=8)
+        self.script.insert("1.0", plan.template(self.minimal.get()))
+
+        ttk.Label(self.win, text="汇编结果", foreground="#6b7684").pack(anchor="w", padx=8, pady=(6, 0))
+        self.out = tk.Text(self.win, wrap="none", font=MONO, height=7, bg="#f6f7f9")
+        self.out.pack(fill="both", expand=True, padx=8, pady=(2, 6))
+
+        bar = ttk.Frame(self.win)
+        bar.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Button(bar, text="检查", width=7, command=self.check).pack(side="left")
+        Tip(bar.winfo_children()[-1], "用 keystone 汇编一遍，看看 cave 长什么样、放不放得下")
+        ttk.Button(bar, text="写入内存", width=9, command=self.write).pack(side="left", padx=6)
+        Tip(bar.winfo_children()[-1], "把 cave 写进去，再把入口改成 b cave；先备份原指令")
+        ttk.Button(bar, text="加入金手指", width=10, command=self.to_cheat).pack(side="left")
+        Tip(bar.winfo_children()[-1], "生成 [code] 块加到 Cheats 页，导出就是 <BID>.txt 里的一节")
+        ttk.Button(bar, text="还原原指令", width=10, command=self.revert).pack(side="left", padx=6)
+        ttk.Button(bar, text="关闭", width=7, command=self.win.destroy).pack(side="right")
+        self.status = ttk.Label(bar, text="第一次用先点「检查」", foreground="#6b7684")
+        self.status.pack(side="left", padx=8)
+        self.words = None
+        self.code = b""
+
+    # ---- 动作
+    def _regen(self):
+        self.script.delete("1.0", "end")
+        self.script.insert("1.0", self.plan.template(self.minimal.get()))
+        self.words, self.code = None, b""
+        self._status("已换成%s模板" % ("精简" if self.minimal.get() else "保存寄存器"))
+
+    def _status(self, text, bad=False):
+        self.status.config(text=text, foreground="#b00020" if bad else "#2b6b3a")
+
+    def check(self, quiet=False):
+        try:
+            self.words, self.code = self.plan.assemble(self.script.get("1.0", "end"))
+        except NxError as e:
+            self._status(str(e), True)
+            return False
+        rows = ["M+%-8X %08X  b #0x%X   ← 入口被换成这条"
+                % (self.plan.rva, self.plan.branch, self.plan.cave)]
+        for i, w in enumerate(self.words):
+            at = self.plan.cave + 4 * i
+            rows.append("M+%-8X %08X  %s" % (at, w, disasm_one(struct.pack("<I", w), at)))
+        self.out.delete("1.0", "end")
+        self.out.insert("1.0", "\n".join(rows))
+        if not quiet:
+            self._status("✓ 汇编通过：cave %d 字节" % len(self.code))
+        return True
+
+    def write(self):
+        if not self.check(quiet=True):
+            return
+        n = self.app.n
+        if not n:
+            self._status("先连接", True)
+            return
+        base = self.plan.main + self.plan.rva
+        try:
+            old, err = n.read(base, 4)
+            if err:
+                raise NxError("读不到入口 0x%X" % base)
+            n.write(self.plan.cave, self.code)      # 先写 cave（绝对地址）
+            n.write(base, struct.pack("<I", self.plan.branch))       # 再把入口改成 b cave
+        except (NxError, OSError) as e:
+            self._status("写入失败：%s" % e, True)
+            return
+        self.app._hook_backup[(self.plan.main, self.plan.rva)] = old
+        self._status("✓ 已写入：入口 M+%X，回去试一下；不对就点「还原原指令」" % self.plan.rva)
+
+    def revert(self):
+        n = self.app.n
+        if not n:
+            self._status("先连接", True)
+            return
+        base = self.plan.main + self.plan.rva
+        old = self.app._hook_backup.get((self.plan.main, self.plan.rva))
+        if not old:
+            old = struct.pack("<I", self.plan.word)
+        try:
+            n.write(base, old)
+        except (NxError, OSError) as e:
+            self._status("还原失败：%s" % e, True)
+            return
+        self._status("✓ 已还原 M+%X 的原指令" % self.plan.rva)
+
+    def to_cheat(self):
+        if not self.check(quiet=True):
+            return
+        try:
+            text = self.plan.cheat_text(self.name.get().strip() or "asm", self.words)
+        except NxError as e:
+            self._status(str(e), True)
+            return
+        app = self.app
+        app.cheats.append({"name": self.name.get().strip() or "asm",
+                           "lines": text.splitlines(), "on": False, "saved": None})
+        app.cheat_sel = len(app.cheats) - 1
+        app.cheat_render()
+        app.cheat_load()
+        app.nb.select(app.t_cheat)
+        self._status("✓ 已加入金手指（Cheats 页，第 %d 条）" % len(app.cheats))
+
+
 class TabHost(object):
     """极简页签宿主：代替 ttk.Notebook，配合自绘页签条（ttk 主题不允许自定义页签颜色）。"""
 
@@ -1752,6 +3570,8 @@ class App(object):
         self._suppress = False
         self.res_hex = None
         self._locked = False
+        self._emu = False          # 当前是不是模拟器后端（模拟器上范围固定为全部可读写）
+        self._hook_backup = {}     # (main, rva) → 原 4 字节，还原用
         self.ptr_ix = None           # PtrIndex
         self.ptr_chains = []         # [(main 偏移, (o1, ...)), ...]
         self.ptr_land = {}           # 链下标 → (落地地址, 绑定值)
@@ -1806,11 +3626,14 @@ class App(object):
         self.b_conn.pack(side="left", padx=4)
         self.b_disc = ttk.Button(bar, text="断开", command=self.disconnect, state="disabled")
         self.b_disc.pack(side="left")
+        self.b_emu = ttk.Button(bar, text="连接模拟器", command=self.connect_emu)
+        self.b_emu.pack(side="left", padx=(10, 0))
+        Tip(self.b_emu, "连本机模拟器：直接读模拟器进程里的内存镜像（不需要 emuhost，\n"
+                        "扫完全部可写内存约 3 秒）；读不到镜像时自动退回 GDB Stub（慢）。\n"
+                        "连上后禁用 IP 和「连接」，搜索范围固定为「全部可读写」。")
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Button(bar, text="暂停", width=6, command=self.do_pause).pack(side="left")
         ttk.Button(bar, text="继续", width=6, command=self.do_resume).pack(side="left", padx=4)
-        self.info = ttk.Label(bar, text="未连接")
-        self.info.pack(side="left", padx=12)
 
         # ---- 常驻指针计算器（切页也在）
         bar2 = ttk.Frame(self.root, padding=(8, 0, 8, 6))
@@ -1844,16 +3667,26 @@ class App(object):
         self.t_ptr = ttk.Frame(self.pages, padding=8)
         self.t_cheat = ttk.Frame(self.pages, padding=8)
         self.t_about = ttk.Frame(self.pages, padding=8)
+        self.t_xwatch = ttk.Frame(self.pages, padding=8)
+        self.t_code = ttk.Frame(self.pages, padding=8)
         self._build_search()
         self._build_mem()
         self._build_watch()
         self._build_ptr()
         self._build_cheats()
         self._build_about()
+        self._build_xwatch()
+        self._build_code()
         self._build_tabs()
 
-        self.status = ttk.Label(self.root, text="就绪", anchor="w", padding=(10, 2))
-        self.status.pack(fill="x")
+        sb = ttk.Frame(self.root)
+        sb.pack(fill="x")
+        self.status = ttk.Label(sb, text="就绪", anchor="w", padding=(10, 2))
+        self.status.pack(side="left", fill="x", expand=True)
+        # 连接信息放最底行右侧：一整行宽度，不会再被顶栏的按钮挤掉
+        self.info = ttk.Label(sb, text="未连接", foreground="#6b7684",
+                              padding=(0, 2, 10, 2))
+        self.info.pack(side="right")
         self.prog_wrap = ttk.Frame(self.root, height=16)
         self.prog_wrap.pack(fill="x", padx=8, pady=(0, 6))
         self.prog_wrap.pack_propagate(False)
@@ -1871,6 +3704,9 @@ class App(object):
         lhead = ttk.Frame(left)
         lhead.pack(fill="x")
         ttk.Label(lhead, text="内存映射").pack(side="left")
+        b_ref = ttk.Button(lhead, text="刷新", width=5, command=self.memmap_refresh)
+        b_ref.pack(side="right")
+        Tip(b_ref, "重新向模拟器 / Switch 枚举一次映射表（游戏加载中映射会一段段多出来）")
         lwrap = ttk.Frame(left)
         lwrap.pack(fill="both", expand=True, pady=(4, 0))
         self.meminfo = ttk.Treeview(lwrap, columns=("type", "start", "end", "perm"),
@@ -1884,6 +3720,16 @@ class App(object):
         self.meminfo.configure(yscrollcommand=msb.set)
         self.meminfo.pack(side="left", fill="both", expand=True)
         msb.pack(side="right", fill="y")
+
+        def _align_head():
+            """标题行的右边缘和列表框（不含滚动条）对齐。"""
+            try:
+                sw = max(msb.winfo_width(), msb.winfo_reqwidth(), 16)
+                lhead.pack_configure(padx=(0, sw))
+            except tk.TclError:
+                pass
+
+        self.root.after_idle(_align_head)
         self.meminfo.bind("<<TreeviewSelect>>", self.pick_region)
         self.region_menu = tk.Menu(self.root, tearoff=0)
         self.region_menu.add_command(label="跳转到内存", command=self.region_to_mem)
@@ -2022,6 +3868,8 @@ class App(object):
         self.hit_menu.add_command(label="寻找指针", command=self.ptr_from_hit)
         self.hit_menu.add_command(label="添加到监视列表", command=self.hit_to_watch)
         self.hit_menu.add_command(label="制作金手指…", command=self.hit_to_cheat)
+        self.hit_menu.add_command(label="谁读写了这个地址",
+                                  command=self.who_from_hit, state="disabled")
         self.hit_menu.add_separator()
         self.hit_menu.add_command(label="删除该行（从结果里过滤掉）", command=self.delete_hit)
         self.tree.bind("<Button-3>", self.popup_hit)
@@ -2083,6 +3931,8 @@ class App(object):
         self.watch_menu.add_command(label="寻找指针", command=self.ptr_from_watch)
         self.watch_menu.add_command(label="修改数值…", command=self.watch_edit_dialog)
         self.watch_menu.add_command(label="制作金手指…", command=self.watch_to_cheat)
+        self.watch_menu.add_command(label="谁读写了这个地址",
+                                    command=self.who_from_watch, state="disabled")
         self.watch_menu.add_separator()
         self.watch_menu.add_command(label="删除该行", command=self.watch_del)
         self.watch_tree.bind("<Button-3>", self.watch_popup)
@@ -2094,12 +3944,645 @@ class App(object):
             self.watch_type_menu.add_command(
                 label=t, command=lambda t=t: self.watch_set_type(t))
 
+    # ---- Watch（谁读写了这个地址，模拟器专属，照 Breeze 的面板做）
+    def _m(self, addr):
+        """绝对地址 → Breeze 的写法：main 模块里是 M+偏移，否则原样十六进制。"""
+        try:
+            base = self.n.main_addr if self.n else 0
+        except AttributeError:
+            base = 0
+        if base and base <= addr < base + 0x8000000:
+            return "M+%X" % (addr - base)
+        return "%X" % addr
+
+    def _build_xwatch(self):
+        f = self.t_xwatch
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="地址").pack(side="left")
+        self.x_addr = ttk.Entry(bar, width=14)
+        self.x_addr.pack(side="left", padx=(3, 8))
+        Tip(self.x_addr, "要盯着看的地址（十六进制）；从内存页 / 搜索结果 / 监视列表右键"
+                        "「谁读写了这个地址」会自动带过来")
+        ttk.Label(bar, text="宽度").pack(side="left")
+        self.x_size = ttk.Combobox(bar, values=("1", "2", "4", "8"), width=3,
+                                   state="readonly")
+        self.x_size.set("4")
+        self.x_size.pack(side="left", padx=(3, 8))
+        Tip(self.x_size, "观察几个字节（硬件观察点只支持 1/2/4/8）")
+        ttk.Label(bar, text="访问类型").pack(side="left")
+        self.x_kind = ttk.Combobox(bar, values=("写", "读", "读写"), width=5,
+                                   state="readonly")
+        self.x_kind.set("写")
+        self.x_kind.pack(side="left", padx=(3, 10))
+        Tip(self.x_kind, "写 = 谁改了这个值；读 = 谁读了它；读写 = 两边都要")
+        self.b_xstart = ttk.Button(bar, text="开始监视", width=8, command=self.xwatch_start)
+        self.b_xstart.pack(side="left")
+        Tip(self.b_xstart, "开始监控。每次命中会把游戏停一下、记下指令和寄存器；\n"
+                          "命中的是热点地址时游戏会明显变卡（Breeze 也一样），所以满 1000 次自动停")
+        self.b_xstop = ttk.Button(bar, text="停止", width=6, command=self.xwatch_stop,
+                                  state="disabled")
+        self.b_xstop.pack(side="left", padx=4)
+        ttk.Button(bar, text="清空", width=6,
+                   command=self.xwatch_clear).pack(side="left")
+        ttk.Button(bar, text="刷新", width=6,
+                   command=self.xwatch_refresh).pack(side="left", padx=4)
+        self.x_follow = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="实时更新", variable=self.x_follow).pack(side="left",
+                                                                      padx=(6, 0))
+        Tip(bar.winfo_children()[-1], "勾上：命中实时进表；不勾：只在你点「刷新」时更新")
+        self.x_info = ttk.Label(bar, text="", foreground="#24506e")
+        self.x_info.pack(side="right", padx=6)
+
+        body = ttk.PanedWindow(f, orient="horizontal")
+        body.pack(fill="both", expand=True, pady=(8, 0))
+        left = ttk.Frame(body)
+        cols = ("rw", "insn", "caller", "count", "before", "after", "last")
+        heads = ("访问", "指令地址", "调用者", "次数", "访问前", "访问后", "最后命中")
+        widths = (46, 120, 110, 46, 80, 80, 78)
+        self.x_tree = ttk.Treeview(left, columns=cols, show="headings",
+                                   selectmode="browse", style="Grid.Treeview")
+        for c, h, w in zip(cols, heads, widths):
+            self.x_tree.heading(c, text=h)
+            self.x_tree.column(c, width=w, anchor="w")
+        sb = ttk.Scrollbar(left, orient="vertical", command=self.x_tree.yview)
+        self.x_tree.configure(yscrollcommand=sb.set)
+        self.x_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        body.add(left, weight=3)
+
+        self.x_detail = tk.Text(body, width=52, font=MONO, wrap="word",
+                                bg="#fbfbfd", fg="#2b3440", padx=6, pady=4,
+                                borderwidth=0, highlightthickness=0)
+        self.x_detail.tag_configure("k", foreground="#6b7684")
+        self.x_detail.tag_configure("v", foreground="#12324f")
+        self.x_detail.insert("end", "选中一行看调用者和寄存器\n", "k")
+        self.x_detail.config(state="disabled")
+        body.add(self.x_detail, weight=2)
+        self.x_tree.bind("<<TreeviewSelect>>", self.xwatch_detail)
+        self.x_tree.bind("<Double-1>", self.xwatch_jump)
+
+        self.x_menu = tk.Menu(self.root, tearoff=0)
+        self.x_menu.add_command(label="转到这条指令（内存页）", command=self.xwatch_jump)
+        self.x_menu.add_command(label="复制指令地址", command=self.xwatch_copy_pc)
+        self.x_menu.add_command(label="复制调用者", command=self.xwatch_copy_caller)
+        self.x_menu.add_separator()
+        self.x_menu.add_command(label="复制指令", command=self.xwatch_copy_insn)
+        self.x_menu.add_separator()
+        self.x_menu.add_command(label="做 ASM 钩子…", command=self.hook_from_watch)
+        Tip(self.x_menu, "在这条指令上做一个 ASM 钩子（cave + 跳回）")
+        self.x_tree.bind("<Button-3>", self.xwatch_menu)
+        self._x_shown = 0
+        self._x_rows = {}          # (类型, PC) → iid
+        self._x_last = {}          # (类型, PC) → 最后一次命中
+
+    def xwatch_start(self):
+        if not self.n:
+            self.status.config(text="先连接模拟器")
+            return
+        if not self._can_watch():
+            self.status.config(text="「谁读写了这个地址」只能在连接模拟器时用：\n"
+                                    "实机 Noexes 拿不到 PC 和寄存器")
+            return
+        try:
+            addr = int(self.x_addr.get().strip().replace("0x", "").replace("0X", ""), 16)
+        except ValueError:
+            self.status.config(text="地址填十六进制，例：21C93FA0BC 或 M+1D4038")
+            return
+        size = int(self.x_size.get() or 4)
+        kind = {"写": "w", "读": "r", "读写": "rw"}.get(self.x_kind.get(), "w")
+        self.xwatch_clear()
+        try:
+            self.n.watch_start(addr, size, kind, 1000)
+        except NxError as e:
+            self.status.config(text="× " + str(e).splitlines()[0])
+            return
+        self.b_xstop.config(state="normal")
+        self.conf["watch_last"] = {"addr": addr, "size": size, "kind": kind}
+        save_conf(self.conf)     # 万一异常退出，下次连接时用来清掉遗留的观察点
+        self.x_info.config(text="监视 %s（%d 字节，%s）" % (self._m(addr), size, self.x_kind.get()))
+        self.status.config(text="读写监视已开始：%s（%s）。命中时游戏会停一下再放行"
+                                 % (self._m(addr), self.x_kind.get()))
+
+    def xwatch_stop(self):
+        if self.n and getattr(self.n, "watch_supported", lambda: False)():
+            try:
+                self.n.watch_stop()
+            except NxError:
+                pass
+        self.b_xstop.config(state="disabled")
+        self._xwatch_pull()
+        self.x_info.config(text="已停止：%d 次命中 / %d 条指令"
+                                % (len(self.n.watch_hits) if self.n else 0,
+                                   len(self._x_rows)))
+
+    def xwatch_refresh(self):
+        self._xwatch_pull()
+
+    def xwatch_clear(self):
+        self.x_tree.delete(*self.x_tree.get_children())
+        self._x_shown = 0
+        self._x_rows = {}
+        self._x_last = {}
+        if self.n and getattr(self.n, "watch_supported", lambda: False)():
+            self.n.watch_hits = []
+        self.x_info.config(text="")
+        self.x_detail.config(state="normal")
+        self.x_detail.delete("1.0", "end")
+        self.x_detail.insert("end", "选中一行看调用者和寄存器\n", "k")
+        self.x_detail.config(state="disabled")
+
+    def _xwatch_pull(self):
+        """把后端新收到的命中按「指令」合并进表（同一指令只占一行，次数自增）。"""
+        n = self.n
+        if not n or not getattr(n, "watch_hits", None):
+            return
+        hits = n.watch_hits
+        if len(hits) <= self._x_shown:
+            return
+        for h in hits[self._x_shown:]:
+            key = (h["kind"], h["pc"])
+            # 同一条指令只占一行：保留信息最全的那份（后来的空字段不覆盖已有值）
+            old = self._x_last.get(key)
+            if old is None:
+                self._x_last[key] = dict(h)
+            else:
+                for k2 in ("insn", "val", "before", "lr", "sp", "regs_all",
+                           "stack", "thread"):
+                    if not old.get(k2) and h.get(k2):
+                        old[k2] = h[k2]
+                old["time"] = h["time"]
+            iid = self._x_rows.get(key)
+            if iid is None:
+                iid = self.x_tree.insert("", "end", values=(
+                    h["kind"], self._m(h["pc"]), self._m(h.get("lr", 0)),
+                    1, h.get("before", ""), h.get("val", ""),
+                    time.strftime("%H:%M:%S", time.localtime(h["time"]))))
+                self._x_rows[key] = iid
+            else:
+                try:
+                    cnt = int(self.x_tree.item(iid, "values")[3]) + 1
+                except (ValueError, IndexError):
+                    cnt = 1
+                self.x_tree.set(iid, "count", cnt)
+                if h.get("val"):           # 重复命中没值，别把旧值盖成空
+                    self.x_tree.set(iid, "before", h.get("before", ""))
+                    self.x_tree.set(iid, "after", h.get("val", ""))
+                self.x_tree.set(iid, "last", time.strftime("%H:%M:%S",
+                                                           time.localtime(h["time"])))
+        self._x_shown = len(hits)
+
+    def _xwatch_poll(self):
+        if self.x_follow.get():
+            self._xwatch_pull()
+        n = self.n
+        running = bool(n and getattr(n, "watch_running", False))
+        self.b_xstop.config(state="normal" if running else "disabled")
+        if n and getattr(n, "watch_hits", None):
+            err = getattr(n, "watch_error", "")
+            self.x_info.config(text="%s：%d 次命中 / %d 条指令%s"
+                                    % ("监视中" if running else "已停止",
+                                       len(n.watch_hits), len(self._x_rows),
+                                       ("（%s）" % err) if err else ""))
+
+    def _code_ranges(self):
+        return [(r.addr, r.end) for r in (self.regions or []) if r.perm & 4]
+
+    def xwatch_detail(self, ev=None):
+        """右栏：指令 / 调用链 / 全部寄存器 / 栈（对齐 Breeze 的详情栏）。"""
+        sel = self.x_tree.selection()
+        self.x_detail.config(state="normal")
+        self.x_detail.delete("1.0", "end")
+        h, kind = None, ""
+        if sel:
+            vals = self.x_tree.item(sel[0], "values")
+            kind = str(vals[0])
+            h = self._x_last.get((kind, self._addr_of(vals[1])))
+        if not h:
+            self.x_detail.insert("end", "选中一行看调用链 / 寄存器 / 栈\n", "k")
+            self.x_detail.config(state="disabled")
+            return
+
+        def kv(k, v=""):
+            self.x_detail.insert("end", "%-8s" % k, "k")
+            if v:
+                self.x_detail.insert("end", v + "\n", "v")
+            else:
+                self.x_detail.insert("end", "\n", "")
+
+        def line(text, tag="v"):
+            self.x_detail.insert("end", text + "\n", tag)
+
+        kv("指令", "%s  %s" % (self._m(h["pc"]), h.get("insn", "?")))
+        kv("调用者", "%s（LR）" % self._m(h.get("lr", 0)))
+        kv("线程", str(h.get("thread", "") or "-"))
+        kv("当前值", "%s（访问前 %s）" % (h.get("val", "") or "-",
+                                    h.get("before", "") or "-"))
+        kv("命中次数", "%d 次" % self._x_count(kind, h["pc"]))
+
+        # 调用链：栈里扫代码指针（没有符号表，只能给地址）
+        st = h.get("stack") or b""
+        code = self._code_ranges()
+        words, frames = [], []
+        for i in range(0, max(0, len(st) - 7), 8):
+            w = struct.unpack_from("<Q", st, i)[0]
+            words.append(w)
+            if any(a <= w < b for a, b in code):
+                frames.append((i, w))
+        self.x_detail.insert("end", "\n调用栈（栈里扫到的代码指针，内层在前）\n", "k")
+        if frames:
+            for k, (off, w) in enumerate(frames[:6]):
+                line("  %d  %-12s  sp+%02X" % (k, self._m(w), off))
+        else:
+            line("  （栈里没扫到代码指针，参考上面的调用者）", "k")
+
+        ra = h.get("regs_all") or {}
+        self.x_detail.insert("end", "\n寄存器\n", "k")
+        row = []
+        for n in ["x%d" % i for i in range(31)] + ["sp", "pc"]:
+            if n in ra:
+                row.append("%s=%X" % (n.rjust(3), ra[n]))
+                if len(row) == 2:
+                    line("  " + "   ".join(row))
+                    row = []
+        if row:
+            line("  " + "   ".join(row))
+        if "cpsr" in ra:
+            line("  cpsr=%X" % ra["cpsr"])
+
+        if words:
+            self.x_detail.insert("end", "\n栈内容 (sp+)\n", "k")
+            for i, w in enumerate(words[:8]):
+                hit = any(a <= w < b for a, b in code)
+                line("  sp+%02X = %016X%s" % (i * 8, w,
+                                               ("   ← " + self._m(w)) if hit else ""),
+                     "v")
+        self.x_detail.config(state="disabled")
+
+    def _x_count(self, kind, pc):
+        iid = self._x_rows.get((kind, pc))
+        if not iid:
+            return 0
+        try:
+            return int(self.x_tree.item(iid, "values")[3])
+        except (ValueError, IndexError):
+            return 0
+
+    def xwatch_copy_caller(self):
+        cur = self.xwatch_current()
+        if not cur:
+            return
+        sel = self.x_tree.selection()
+        lr = self.x_tree.item(sel[0], "values")[2] if sel else ""
+        self.copy_text(str(lr))
+        self.status.config(text="已复制调用者 %s" % lr)
+
+    def _addr_of(self, text):
+        """"M+1D4038" / "21C93FA0BC" → 绝对地址。"""
+        s = str(text).strip()
+        try:
+            if s.upper().startswith("M+"):
+                base = self.n.main_addr if self.n else 0
+                return base + int(s[2:], 16)
+            return int(s, 16)
+        except ValueError:
+            return 0
+
+    def xwatch_current(self):
+        sel = self.x_tree.selection()
+        if not sel:
+            return None
+        vals = self.x_tree.item(sel[0], "values")
+        h = self._x_last.get((str(vals[0]), self._addr_of(vals[1])))
+        if not h:
+            return None
+        return h["pc"], h.get("insn", ""), h
+
+    def xwatch_copy_pc(self):
+        cur = self.xwatch_current()
+        if not cur:
+            return
+        txt = self._m(cur[0])
+        self.copy_text(txt)
+        self.status.config(text="已复制指令地址 %s" % txt)
+
+    def xwatch_copy_insn(self):
+        cur = self.xwatch_current()
+        if not cur:
+            return
+        self.copy_text(cur[1])
+        self.status.config(text="已复制指令：%s" % cur[1])
+
+    def xwatch_jump(self, ev=None):
+        cur = self.xwatch_current()
+        if not cur:
+            return
+        self.nb.select(self.t_mem)
+        self.goto_addr(cur[0], keep_text=False)
+
+    # ---- ASM 钩子（Breeze 的 Hook here）
+    def code_cave(self, size=0x100):
+        """在 main 的可执行段里找一段够大的全零尾部（Breeze 的 cave 位置）。"""
+        n = self.n
+        main = getattr(n, "main_addr", 0) if n else 0
+        regs = [r for r in (self.regions or [])
+                if (r.perm & 4) and main <= r.addr < main + 0x8000000]
+        for r in sorted(regs, key=lambda x: x.addr, reverse=True):
+            data, err = n.read(r.addr, r.size)
+            if err or not data:
+                continue
+            i = len(data)
+            while i > 0 and data[i - 1] == 0:
+                i -= 1
+            if len(data) - i >= size:
+                cave = (r.addr + i + 0xF) & ~0xF
+                return cave, r.addr + len(data)
+        return 0, 0
+
+    def hook_dialog(self, addr):
+        if not self.n:
+            self.status.config(text="先连接")
+            return
+        if not self._can_watch():
+            self.status.config(text="ASM 钩子要连接模拟器才能用（实机拿不到寄存器）")
+            return
+        if keystone is None:
+            messagebox.showerror("钩子", "没装 keystone-engine，做不了钩子\n\n"
+                                        "pip install keystone-engine")
+            return
+        main = getattr(self.n, "main_addr", 0)
+        if not main or not (main <= addr < main + 0x8000000):
+            self.status.config(text="只能对 main 模块里的代码做钩子：0x%X 不在 main 里" % addr)
+            return
+        rva = addr - main
+        raw, err = self.n.read(addr, 4)
+        if err or len(raw) < 4:
+            self.status.config(text="读不到 0x%X 的指令" % addr)
+            return
+        word = struct.unpack("<I", raw[:4])[0]
+        if (word >> 26) == 5:
+            messagebox.showinfo("钩子", "M+%X 已经是一条跳转（可能是别的钩子），换个地方" % rva)
+            return
+        cave, cave_end = self.code_cave(0x100)
+        if not cave:
+            messagebox.showerror("钩子", "main 的代码段里找不到空白区放 cave")
+            return
+        plan = HookPlan(main, rva, word, cave, cave_end, disasm_one(raw[:4], addr))
+        try:                       # 空闲寄存器分析（Breeze 的 free_regs）
+            def read_word(rv):
+                d, err = self.n.read(main + rv, 4)
+                if err or len(d) < 4:
+                    return None
+                return struct.unpack("<I", d)[0]
+            plan.free = free_registers(read_word, rva, first_word=word)
+        except Exception:          # noqa: BLE001 - 分析失败就不列空闲寄存器
+            plan.free = None
+        dlg = HookDialog(self, plan)
+        dlg.win.lift()
+
+    def hook_from_mem(self):
+        a = self.sel or self.cur
+        if not a:
+            self.status.config(text="先在内存里点一个字节（那里应该是一条指令）")
+            return
+        self.hook_dialog(a)
+
+    def hook_from_watch(self):
+        cur = self.xwatch_current()
+        if not cur:
+            self.status.config(text="先在 Watch 表里选一行")
+            return
+        self.hook_dialog(cur[0])
+
+    def xwatch_menu(self, ev):
+        iid = self.x_tree.identify_row(ev.y)
+        if not iid:
+            return
+        self.x_tree.selection_set(iid)
+        self._sync_watch_items()
+        self.x_menu.tk_popup(ev.x_root, ev.y_root)
+
+    def who_watched(self, addr):
+        """各处右键：「谁读写了这个地址」→ 切到 Watch 页并直接开始监控"""
+        if not self._can_watch():
+            self.status.config(text="「谁读写了这个地址」要连接模拟器才能用：\n"
+                                    "实机 Noexes 拿不到 PC / 寄存器")
+            return
+        self.nb.select(self.t_xwatch)
+        self.x_addr.delete(0, "end")
+        self.x_addr.insert(0, addr_plain(addr))
+        self.xwatch_start()
+
+    def _sync_watch_items(self):
+        """右键菜单里的 Watch 项：实机时置灰。"""
+        ok = self._can_watch()
+        st = "normal" if ok else "disabled"
+        for menu, label in ((getattr(self, "hit_menu", None), "谁读写了这个地址"),
+                            (getattr(self, "watch_menu", None), "谁读写了这个地址"),
+                            (getattr(self, "mem_menu", None), "谁读写了这个地址"),
+                            (getattr(self, "ptr_menu", None), "谁读写了这个地址"),
+                            (getattr(self, "mem_menu", None), "做 ASM 钩子（这里的指令）…"),
+                            (getattr(self, "c_menu", None), "做 ASM 钩子（这条指令）…"),
+                            (getattr(self, "x_menu", None), "做 ASM 钩子…"),
+                            (getattr(self, "x_menu", None), None)):
+            if menu is None:
+                continue
+            try:
+                end = menu.index("end")
+            except tk.TclError:
+                continue
+            for i in range(int(end) + 1 if end is not None else 0):
+                try:
+                    if label and menu.entrycget(i, "label") == label:
+                        menu.entryconfig(i, state=st)
+                except tk.TclError:
+                    continue
+
+    # ---- Code（反汇编查看，Breeze 的 Code 页最小版）
+    def _build_code(self):
+        f = self.t_code
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="地址").pack(side="left")
+        self.c_addr = ttk.Entry(bar, width=14)
+        self.c_addr.pack(side="left", padx=(4, 6))
+        self.c_addr.bind("<Return>", lambda e: self.code_goto())
+        Tip(self.c_addr, "十六进制地址，或 M+偏移 / main+偏移")
+        b = ttk.Button(bar, text="跳转", width=6, command=self.code_goto)
+        b.pack(side="left")
+        b = ttk.Button(bar, text="上翻", width=6, command=lambda: self.code_page(-1))
+        b.pack(side="left", padx=(8, 0))
+        b = ttk.Button(bar, text="下翻", width=6, command=lambda: self.code_page(1))
+        b.pack(side="left", padx=4)
+        b = ttk.Button(bar, text="看当前 PC", width=11, command=self.code_pc)
+        b.pack(side="left", padx=(8, 0))
+        Tip(b, "暂停一下读寄存器里的 PC，把列表跳过去，然后自动继续跑")
+        self.c_count = ttk.Combobox(bar, values=("48", "96", "192"), width=4,
+                                    state="readonly")
+        self.c_count.set("96")
+        self.c_count.pack(side="left", padx=(8, 0))
+        self.c_count.bind("<<ComboboxSelected>>",
+                          lambda e: self.code_show(self._code_base))
+        self.c_info = ttk.Label(bar, text="", foreground="#6b7684")
+        self.c_info.pack(side="left", padx=10)
+
+        wrap = ttk.Frame(f)
+        wrap.pack(fill="both", expand=True, pady=(8, 0))
+        self.c_tree = ttk.Treeview(wrap, columns=("addr", "word", "insn", "ops"),
+                                   show="headings", selectmode="browse",
+                                   style="Grid.Treeview")
+        for c, txt, w in (("addr", "地址", 120), ("word", "机器码", 86),
+                          ("insn", "指令", 90), ("ops", "操作数", 480)):
+            self.c_tree.heading(c, text=txt)
+            self.c_tree.column(c, width=w, anchor="w",
+                               stretch=(c == "ops"))
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.c_tree.yview)
+        self.c_tree.configure(yscrollcommand=sb.set)
+        self.c_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.c_tree.bind("<Double-1>", lambda e: self.code_hook())
+
+        self.c_menu = tk.Menu(self.root, tearoff=0)
+        self.c_menu.add_command(label="做 ASM 钩子（这条指令）…", command=self.code_hook)
+        self.c_menu.add_separator()
+        self.c_menu.add_command(label="复制地址", command=self.code_copy_addr)
+        self.c_menu.add_command(label="复制指令", command=self.code_copy_insn)
+        self.c_menu.add_command(label="在内存页查看", command=self.code_to_mem)
+        self.c_tree.bind("<Button-3>", self.code_popup)
+        self._code_base = 0
+        self._code_rows = {}
+
+    def code_goto(self):
+        txt = self.c_addr.get().strip().replace("0x", "").replace("0X", "")
+        if not txt:
+            return
+        low = txt.lower()
+        try:
+            if low.startswith("m+") or low.startswith("main+"):
+                base = getattr(self.n, "main_addr", 0) if self.n else 0
+                if not base:
+                    self.status.config(text="还没连接，不知道 main 在哪")
+                    return
+                addr = base + int(txt.split("+", 1)[1], 16)
+            else:
+                addr = int(txt, 16)
+        except ValueError:
+            self.status.config(text="地址填十六进制，例：808BA000 或 M+1000")
+            return
+        self.code_show(addr)
+
+    def code_show(self, addr):
+        if not self.n:
+            self.status.config(text="先连接")
+            return
+        try:
+            cnt = int(self.c_count.get())
+        except ValueError:
+            cnt = 96
+        self._code_base = addr
+        data, err = self.n.read(addr, cnt * 4)
+        if err or not data:
+            self.c_info.config(text="0x%X 读不到" % addr)
+            return
+        self.c_addr.delete(0, "end")
+        self.c_addr.insert(0, "%X" % addr)
+        self.c_tree.delete(*self.c_tree.get_children())
+        self._code_rows = {}
+        for a, raw, mnem, ops in disasm_all(data, addr):
+            hint = ""
+            w = struct.unpack("<I", raw[:4])[0] if len(raw) >= 4 else 0
+            if (w >> 26) == 5:
+                hint = "   ← 跳转"
+            iid = self.c_tree.insert("", "end",
+                                     values=(self._m(a),
+                                             "%08X" % w if len(raw) >= 4 else "",
+                                             mnem, ops + hint))
+            self._code_rows[iid] = a
+        self.c_info.config(text="%s 起，%d 条指令" % (self._m(addr), len(self._code_rows)))
+        kids = self.c_tree.get_children()
+        if kids:
+            self.c_tree.see(kids[0])
+
+    def code_page(self, delta):
+        try:
+            cnt = int(self.c_count.get())
+        except ValueError:
+            cnt = 96
+        self.code_show(max(0, self._code_base + delta * cnt * 4))
+
+    def code_pc(self):
+        if not self.n:
+            self.status.config(text="先连接")
+            return
+
+        def job():
+            self.n.pause()
+            try:
+                return self.n._stop_regs().get("pc", 0)
+            finally:
+                self.n.resume()
+
+        def done(pc):
+            if pc:
+                self.code_show(pc)
+            else:
+                self.c_info.config(text="没读到 PC")
+
+        self.run(job, done, "读 PC…", on_error=lambda m: self.c_info.config(text=str(m)))
+
+    def code_pick(self):
+        sel = self.c_tree.selection()
+        if not sel:
+            return None
+        a = self._code_rows.get(sel[0], 0)
+        vals = self.c_tree.item(sel[0], "values")
+        return a, str(vals[1]), ("%s %s" % (vals[2], vals[3])).strip()
+
+    def code_copy_addr(self):
+        cur = self.code_pick()
+        if not cur:
+            return
+        self.copy_text("%X" % cur[0])
+        self.status.config(text="已复制地址 %X" % cur[0])
+
+    def code_copy_insn(self):
+        cur = self.code_pick()
+        if not cur:
+            return
+        self.copy_text(cur[2])
+        self.status.config(text="已复制指令：%s" % cur[2])
+
+    def code_to_mem(self):
+        cur = self.code_pick()
+        if not cur:
+            return
+        self.nb.select(self.t_mem)
+        self.goto_addr(cur[0], keep_text=False)
+
+    def code_hook(self):
+        cur = self.code_pick()
+        if not cur:
+            self.status.config(text="先在 Code 页选一条指令")
+            return
+        self.hook_dialog(cur[0])
+
+    def code_popup(self, ev):
+        iid = self.c_tree.identify_row(ev.y)
+        if not iid:
+            return
+        self.c_tree.selection_set(iid)
+        self._sync_watch_items()
+        self.c_menu.tk_popup(ev.x_root, ev.y_root)
+
     def _build_tabs(self):
         """自绘页签：只改颜色，不影响其它控件的系统主题。"""
         self._tab_pairs = []
+        self._tab_off = set()
         for fr, text in ((self.t_search, "搜索数值"), (self.t_mem, "内存查看"),
                          (self.t_watch, "监视列表"), (self.t_ptr, "寻找指针"),
-                         (self.t_cheat, "Cheats"), (self.t_about, "关于")):
+                         (self.t_xwatch, "读写监视"),
+                         (self.t_code, "Code"), (self.t_cheat, "Cheats"),
+                         (self.t_about, "关于")):
             self.nb.add(fr, text)
             outer = tk.Frame(self.tabbar, bg="#c7ccd1")
             outer.pack(side="left", fill="y", padx=(0, 2))
@@ -2107,9 +4590,38 @@ class App(object):
                           padx=15, pady=6, cursor="hand2", bd=0, bg=self._tab_bg)
             lb.pack(padx=(1, 1), pady=(1, 0), fill="both", expand=True)
             for w in (outer, lb):
-                w.bind("<Button-1>", lambda e, f=fr: self.nb.select(f))
+                w.bind("<Button-1>", lambda e, f=fr: self._tab_click(f))
             self._tab_pairs.append((fr, outer, lb))
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self._sync_tabs())
+        self._refresh_tab_state()
+        self._sync_tabs()
+
+    def _tab_click(self, fr):
+        if fr in self._tab_off:
+            name = "读写监视" if fr is self.t_xwatch else "Code"
+            self.status.config(text="「%s」要连接模拟器才能用：实机 Noexes 拿不到 PC / 寄存器" % name)
+            return
+        self.nb.select(fr)
+
+    def _can_watch(self):
+        """谁能读写了这个地址，只有模拟器后端做得到。"""
+        return bool(self.n) and bool(getattr(self.n, "watch_supported", lambda: False)())
+
+    def _refresh_tab_state(self):
+        """读写监视 / Code 只在模拟器连上时可用，其余时候点不动。"""
+        off = set() if self._can_watch() else {self.t_xwatch, self.t_code}
+        self._tab_off = off
+        for fr, outer, lb in getattr(self, "_tab_pairs", []):
+            if fr in off:
+                lb.config(fg="#aeb6bf", cursor="arrow")
+                outer.config(cursor="arrow")
+            else:
+                lb.config(fg="#333333", cursor="hand2")
+                outer.config(cursor="hand2")
+        if self.t_xwatch in off and self.nb.select() == str(self.t_xwatch):
+            self.nb.select(self.t_mem)
+        if self.t_code in off and self.nb.select() == str(self.t_code):
+            self.nb.select(self.t_mem)
         self._sync_tabs()
 
     def _sync_tabs(self):
@@ -2118,13 +4630,14 @@ class App(object):
                 and not getattr(self, "_bid_busy", False):
             self.root.after(80, self._bid_scan)      # 切到 Cheats 页时补读一次
         for fr, outer, lb in getattr(self, "_tab_pairs", []):
+            off = fr in getattr(self, "_tab_off", ())
             if str(fr) == cur:
                 outer.config(bg="#d81b5f")
                 lb.config(bg=TAB_PINK, fg="#FFFFFF",
                           font=("Microsoft YaHei UI", 9, "bold"))
             else:
                 outer.config(bg="#c7ccd1")
-                lb.config(bg=self._tab_bg, fg="#333333",
+                lb.config(bg=self._tab_bg, fg="#aeb6bf" if off else "#333333",
                           font=("Microsoft YaHei UI", 9))
 
     # ---- 关于
@@ -2139,9 +4652,10 @@ class App(object):
                  anchor="center").pack(fill="x", pady=(0, 18))
 
         body = [
-            "这是用 Python 写的、以 Noexes 端口连接 Switch 的工具",
+            "这是用 Python 写的 Switch 内存搜索工具，实机走 Noexes，模拟器直接读内存镜像",
             "在作者 tomvita 的 Breeze Studio 的代码下得到了很多启发",
             "我整合了 Noexes、PointerSearcher-SE、Breeze Studio 三个能组合的实用功能",
+            "支持：实机（Noexes 1.1.159）/ 模拟器（eden、yuzu 系，要开 GDB Stub）",
         ]
         for line in body:
             tk.Label(f, text=line, font=("Microsoft YaHei UI", 10), bg=bg,
@@ -2247,7 +4761,8 @@ class App(object):
         row2.pack(fill="x", pady=(6, 0))
         self.b_psearch = ttk.Button(row2, text="搜索", width=8, command=self.ptr_search)
         self.b_psearch.pack(side="left")
-        Tip(self.b_psearch, "没索引会自动抓一次（约 10 秒）；0 条会自动加大范围重试；完成后自动验证")
+        Tip(self.b_psearch, "没索引会自动抓一次（约 10 秒）；按你填的参数搜；"
+                           "高级里可以关掉「自动放大范围」")
         self.b_pstop = ttk.Button(row2, text="停止", width=6, command=self.ptr_stop_now)
         self.b_pstop.pack(side="left", padx=4)
         ttk.Button(row2, text="清空", width=6, command=self.ptr_clear).pack(side="left")
@@ -2294,6 +4809,11 @@ class App(object):
         self.p_budget.pack(side="left")
         Tip(self.p_budget, "一次搜索最多跑多少秒，超时就带着已有结果返回；一般不用改")
         ttk.Label(adv, text="秒").pack(side="left", padx=(2, 0))
+        self.p_ladder = tk.BooleanVar(value=bool(conf.get("ladder", True)))
+        cb_lad = ttk.Checkbutton(adv, text="找不到时自动放大范围", variable=self.p_ladder)
+        cb_lad.pack(side="left", padx=(14, 0))
+        Tip(cb_lad, "勾上：按你填的范围没找到时，自动 ×4 重试（共享上面的时间上限）；\n"
+                    "不勾：只按你填的范围搜一次，0 条就是 0 条（不会再改你的输入框）")
 
         frow = ttk.Frame(self.ptr_advbox)
         frow.pack(fill="x", pady=(6, 0))
@@ -2346,6 +4866,8 @@ class App(object):
         self.ptr_menu.add_command(label="复制链表达式", command=self.ptr_copy_chain)
         self.ptr_menu.add_command(label="添加到监视列表", command=self.ptr_to_watch)
         self.ptr_menu.add_command(label="制作金手指…", command=self.ptr_to_cheat)
+        self.ptr_menu.add_command(label="谁读写了这个地址",
+                                  command=self.who_from_ptr, state="disabled")
         self.ptr_menu.add_separator()
         self.ptr_menu.add_command(label="删除该行", command=self.ptr_del)
 
@@ -2667,6 +5189,18 @@ class App(object):
         self._bid_busy = False
         self._bid_done(bid)
 
+    def copy_text(self, text):
+        """复制到系统剪贴板（关掉客户端后照样能粘）。"""
+        if copy_to_clipboard(text):
+            return True
+        try:                      # 兜底：至少本进程里能粘
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(text))
+            self.root.update()
+            return True
+        except tk.TclError:
+            return False
+
     def _copy_bid(self):
         if not self.bid:
             if self.n:
@@ -2675,8 +5209,7 @@ class App(object):
             else:
                 self.status.config(text="先连接游戏，才能读 BID")
             return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(self.bid)
+        self.copy_text(self.bid)
         self.status.config(text="已复制 BID：" + self.bid)
 
     def _bid_done(self, bid):
@@ -2773,6 +5306,30 @@ class App(object):
             return
         self.watch_add_addr(self.sel, self.wtype.get())
 
+    def who_from_mem(self):
+        a = self.sel or self.cur
+        if not a:
+            self.status.config(text="先在内存里点一个字节，或先跳转")
+            return
+        self.who_watched(a)
+
+    def who_from_hit(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        try:
+            addr = int(self.tree.item(sel[0], "values")[0], 16)
+        except (ValueError, IndexError, tk.TclError):
+            return
+        self.who_watched(addr)
+
+    def who_from_watch(self):
+        it = self._watch_sel()
+        if not it or not it.get("addr"):
+            self.status.config(text="这一项还没解析出地址，先点「刷新」")
+            return
+        self.who_watched(it["addr"])
+
     def mem_to_cheat(self):
         """内存查看右键 → 制作金手指（默认 4 字节，值取当前字节）。"""
         if not self.sel:
@@ -2793,8 +5350,7 @@ class App(object):
             return
         c = self.cheats[i]
         text = "\n".join(c["lines"])
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
+        self.copy_text(text)
         self.status.config(text="已复制 %s 的 %d 行" % (c["name"], len(c["lines"])))
 
     def cheat_del(self):
@@ -2953,6 +5509,7 @@ class App(object):
         p["all"] = bool(self.p_all.get())
         if p["all"]:
             p["chains"] = 0          # 0 = 不限
+        p["ladder"] = bool(self.p_ladder.get())
         return p
 
     def ptr_save_params(self):
@@ -2961,6 +5518,7 @@ class App(object):
                             "num": int(self.p_num.get() or PTR_NUM),
                             "chains": int(self.p_chains.get() or PTR_CHAINS),
                             "all": bool(self.p_all.get()),
+                            "ladder": bool(self.p_ladder.get()),
                             "budget": int(self.p_budget.get() or PTR_BUDGET),
                             "type": self.p_type.get()}
         save_conf(self.conf)
@@ -3131,6 +5689,9 @@ class App(object):
                    % (n, sec, ix.main[0], ix.heap[0])
             if rc:                      # 中途停止：索引能用，但只扫了一部分
                 note += "  ⚠ 提前停止，索引不完整（rc=0x%X）" % rc
+            extra = getattr(self.n, "last_dump_note", "")
+            if extra:
+                note += "  " + extra
             self._ptr_install(ix, note)
             self.prog["value"] = 100
             try:
@@ -3515,25 +6076,36 @@ class App(object):
         self.ptr_keep = set()
         self.ptr_render()
 
-        # 0 条就自动把范围放大 4 倍重试：省得用户去猜参数（末段按范围的 1/32 跟走）
+        # 0 条就自动把范围放大 4 倍重试；但**共享一个总时间上限**，
+        # 否则 6 次 × 45 秒 = 最多要等 4 分半（Breeze 一次扫完就返回）
+        asked = p["range"]
         ladder = []
-        r = max(0x800, p["range"])
-        while True:
-            ladder.append(r)
-            if r >= 0x400000 or len(ladder) >= 6:
-                break
-            r *= 4
+        if p.get("ladder", True):
+            r = max(0x800, asked)
+            while True:
+                ladder.append(r)
+                if r >= 0x400000 or len(ladder) >= 4:
+                    break
+                r *= 4
+        else:
+            ladder = [max(0x800, asked)]      # 用户说不要放大：就只搜这一个范围
 
         def job():
             t0 = time.time()
+            deadline = t0 + max(5, p["budget"])
             tried = []
-            for r in ladder:
+            for i, r in enumerate(ladder):
                 if self.ptr_stop:
                     break
+                left = deadline - time.time()
+                if left <= 0.5:
+                    break
+                # 最后一档把剩下的时间全给它，前面每档最多分一半（留余地给后面的重试）
+                part = left if i == len(ladder) - 1 else min(left * 0.5, max(8.0, left / 3.0))
                 last = ptr_last_for(r)
-                self.q.put(("status", "范围 0x%X：搜索中…" % r))
+                self.q.put(("status", "范围 0x%X：搜索中…（还剩 %.0f 秒）" % (r, left)))
                 ch = ix.chains(p["target"], p["depth"], r, last, p["num"],
-                               PTR_MAXNODE, min(p["budget"], 45), p["chains"] or PTR_CHAIN_MAX,
+                               PTR_MAXNODE, part, p["chains"] or PTR_CHAIN_MAX,
                                stop=lambda: self.ptr_stop)
                 tried.append((r, last, len(ch)))
                 if ch:
@@ -3546,20 +6118,25 @@ class App(object):
             self.ptr_render()
             if ch:
                 self.ptr_save_scan(ch, p, rng, last, ix.main[0] if ix.main[0] else self.ptr_main)
-                # 把真正命中的参数回填，下次搜索/逐层就不用再猜
-                self.p_range.delete(0, "end")
-                self.p_range.insert(0, "%X" % rng)
-                self.ptr_save_params()
-                self.ptr_level_lbl.config(text="整段搜索：%d 条链" % len(ch))
-                self.status.config(text="搜索完成：%d 条链，%.1f 秒（范围 0x%X、末段 0x%X）"
-                                        % (len(ch), sec, rng, last))
+                # 输入框保持用户填的值不删——只把实际用的范围写进常驻标签和状态栏
+                if rng == asked:
+                    detail = "范围 0x%X、末段 0x%X" % (rng, last)
+                else:
+                    detail = ("你填的 0x%X 没找到，自动放大到 0x%X（末段 0x%X）"
+                              % (asked, rng, last))
+                self.ptr_level_lbl.config(text="整段搜索：%d 条链（%s）" % (len(ch), detail))
+                self.status.config(text="搜索完成：%d 条链，%.1f 秒（%s）"
+                                        % (len(ch), sec, detail))
                 if self.n:
                     self.ptr_verify()
             else:
                 self.ptr_level_lbl.config(text="整段搜索：0 条链")
-                self.status.config(
-                    text="0 条链（已试到范围 0x%X）。可以再加大范围/候选数，或用「开始+逐层」看候选"
-                         % ladder[-1])
+                if p.get("ladder", True):
+                    txt = ("0 条链（你填的 0x%X 到 0x%X 都试过了）。可以再加大范围/候选数，"
+                           "或用「开始+逐层」看候选" % (ladder[0], ladder[-1]))
+                else:
+                    txt = ("0 条链（只搜了你填的范围 0x%X）。可以加大范围/候选数重试" % asked)
+                self.status.config(text=txt)
 
         self.run(job, done, "搜索指针链…",
                  on_error=lambda m: messagebox.showerror("指针搜索", m))
@@ -4068,7 +6645,19 @@ class App(object):
         iid = self.ptr_tree.identify_row(ev.y)
         if iid:
             self.ptr_tree.selection_set(iid)
-            self.ptr_menu.tk_popup(ev.x_root, ev.y_root)
+            self._sync_watch_items()
+        self.ptr_menu.tk_popup(ev.x_root, ev.y_root)
+
+    def who_from_ptr(self):
+        """指针结果右键：「谁读写了这个地址」——用这条链的落地地址。"""
+        i = self._ptr_pick()
+        if i is None:
+            return
+        land = (self.ptr_land or {}).get(i)
+        if land and land[0]:
+            self.who_watched(land[0])
+        else:
+            self.status.config(text="这条链还没算出落地地址，先点「刷新落地」")
 
     def _ptr_pick(self):
         sel = self.ptr_tree.selection()
@@ -4095,8 +6684,7 @@ class App(object):
         if i is None:
             return
         base, offs = self.ptr_chains[i]
-        self.root.clipboard_clear()
-        self.root.clipboard_append(chain_text(base, offs))
+        self.copy_text(chain_text(base, offs))
         self.status.config(text="已复制：" + chain_text(base, offs))
 
     def ptr_to_watch(self):
@@ -4607,6 +7195,7 @@ class App(object):
         if not iid:
             return
         self.watch_tree.selection_set(iid)
+        self._sync_watch_items()
         self.watch_menu.tk_popup(ev.x_root, ev.y_root)
 
     def watch_jump(self):
@@ -4624,8 +7213,7 @@ class App(object):
         if not it or not it.get("addr"):
             return
         s = addr_plain(it["addr"])
-        self.root.clipboard_clear()
-        self.root.clipboard_append(s)
+        self.copy_text(s)
         self.status.config(text="已复制 " + s)
 
     def watch_del(self):
@@ -4787,7 +7375,11 @@ class App(object):
         self.mem_menu.add_separator()
         self.mem_menu.add_command(label="寻找指针", command=self.ptr_from_mem)
         self.mem_menu.add_command(label="添加到监视列表", command=self.mem_to_watch)
+        self.mem_menu.add_command(label="谁读写了这个地址",
+                                  command=self.who_from_mem, state="disabled")
         self.mem_menu.add_command(label="制作金手指…", command=self.mem_to_cheat)
+        self.mem_menu.add_command(label="做 ASM 钩子（这里的指令）…",
+                                  command=self.hook_from_mem)
         self.hexbox.bind("<Button-3>", self.popup_mem)
         self.root.bind_all("<Control-c>", self._global_copy, add="+")
         self.root.bind_all("<Control-v>", self._global_paste, add="+")
@@ -5074,8 +7666,7 @@ class App(object):
             txt = raw
         else:
             txt = " ".join(raw[i:i + 2] for i in range(0, len(raw), 2))
-        self.root.clipboard_clear()
-        self.root.clipboard_append(txt)
+        self.copy_text(txt)
         self.status.config(text="已复制 %d 字节（%s）"
                               % (len(raw) // 2, "ASCII" if fmt == "ascii" else "HEX"))
         return "break"
@@ -5085,8 +7676,7 @@ class App(object):
             self.status.config(text="先点一个字节")
             return
         s = addr_plain(self.sel)
-        self.root.clipboard_clear()
-        self.root.clipboard_append(s)
+        self.copy_text(s)
         self.status.config(text="已复制地址 %s" % s)
 
     def popup_mem(self, ev):
@@ -5100,6 +7690,7 @@ class App(object):
             self._show_sel(self.sel)
         except (tk.TclError, ValueError):
             pass
+        self._sync_watch_items()
         self.mem_menu.tk_popup(ev.x_root, ev.y_root)
 
     # ---- 线程
@@ -5173,39 +7764,111 @@ class App(object):
         self.conf["ip"] = self.ip.get().strip()
         save_conf(self.conf)
         self.info.config(text="已连接，附加中…")
-        self.b_conn.config(state="disabled")
-        self.b_disc.config(state="normal")
+        self._lock_conn(True)
+        self.run(lambda: self.n.prepare(resume=True), self._attached,
+                 "附加并枚举映射…", on_error=self._attach_fail)
 
-        def done(r):
-            pid, regs = r
-            self.regions = regs
-            self.bid = ""
-            self.info.config(text="TID %016X  main=0x%X  heap=0x%X"
-                                  % (getattr(self.n, "tid", 0),
-                                     self.n.main_addr, self.n.heap_addr))
-            lo, hi = self.main_range()
-            self.refresh_scopes()
+    def connect_emu(self):
+        """连模拟器：直读（默认）；读不到内存镜像才退回 GDB Stub（慢 100 倍）。"""
+        if self.n:
+            return
+        errs = []
+        for make in (lambda: FastNx("127.0.0.1", GdbNx.GDB_PORT),
+                     lambda: GdbNx("127.0.0.1", GdbNx.GDB_PORT)):
+            try:
+                self.n = make()
+                break
+            except NxError as e:
+                errs.append(str(e))
+        if not self.n:
+            messagebox.showerror("模拟器", "\n\n".join(errs))
+            return
+        kind = getattr(self.n, "kind_name", "模拟器")
+        try:                         # 上次异常退出可能把观察点留在模拟器里
+            self.n.stale_watch = self.conf.get("watch_last")
+        except AttributeError:
+            pass
+        self.info.config(text="%s已连接，等待游戏加载…" % (kind and "[%s] " % kind))
+        self._lock_conn(True)
+        self.run(lambda: self.n.prepare(resume=True,
+                                        note=lambda s: self.q.put(("status", s))),
+                 self._attached, "等待游戏加载（最长 180 秒）…",
+                 on_error=self._attach_fail)
+
+    def _lock_conn(self, busy):
+        """连上后锁住 IP / 连接 / 模拟器；断开后恢复。"""
+        state = "disabled" if busy else "normal"
+        for w in (self.ip, self.b_conn, self.b_emu):
+            try:
+                w.config(state=state)
+            except tk.TclError:
+                pass
+        try:
+            self.b_disc.config(state="normal" if busy else "disabled")
+        except tk.TclError:
+            pass
+
+    def _emu_scope(self, emu):
+        """模拟器上固定「全部可读写」（Breeze Studio 就没有选范围这一步）。
+
+        实机的范围 / 起止框行为完全不变。
+        """
+        self._emu = bool(emu)
+        if emu:
             self.scope.set(SC_ALL)
             self.on_scope()
-            if self.ptr_ix and self.n.main_addr and self.ptr_ix.main[0] != self.n.main_addr:
-                self.ptr_ix = None       # 游戏重启了，旧索引作废，下次搜索自动重抓
-                self.ptr_info_set("索引已过期（游戏重启，地址变了），下次搜索会自动重抓")
-                self.ptr_level_lbl.config(text="")
-            self.status.config(text="✓ 已成功连接上 Switch，并已附加到游戏")
-            self._mem_reset()      # 不自动读 main，等用户自己跳转
-            if self.watch:
-                self.watch_refresh()   # 连接前就加过的监视项，连上后自动补读
-            self.root.after(120, self._bid_scan)     # 顺手把 build-id 读出来，导出时当文件名
+        self._lock_scope(self._locked)
 
-        def fail(msg):
-            self.status.config(text="× " + msg.splitlines()[0])
-            messagebox.showerror("附加失败", msg + "\n\n" +
-                                 "\n".join(getattr(self.n, "diag", [])))
+    def _attached(self, r):
+        pid, regs = r
+        self.regions = regs
+        self.bid = ""
+        emu = getattr(self.n, "is_emu", False)      # 后端自己声明，UI 不认具体类
+        kind = getattr(self.n, "kind_name", "")
+        self.info.config(text="%sTID: %016X    main: 0x%X    heap: 0x%X"
+                              % ("[%s] " % kind if emu and kind else ("[模拟器] " if emu else ""),
+                                 getattr(self.n, "tid", 0),
+                                 self.n.main_addr, self.n.heap_addr))
+        self.refresh_scopes()
+        self.scope.set(SC_ALL)
+        self.on_scope()
+        self._emu_scope(emu)
+        if self.ptr_ix and self.n.main_addr and self.ptr_ix.main[0] != self.n.main_addr:
+            self.ptr_ix = None       # 游戏重启了，旧索引作废，下次搜索自动重抓
+            self.ptr_info_set("索引已过期（游戏重启，地址变了），下次搜索会自动重抓")
+            self.ptr_level_lbl.config(text="")
+        self.status.config(text="✓ 已连接（%s），枚举到 %d 段映射"
+                                % (kind or "模拟器", len(regs))
+                                if emu else "✓ 已成功连接上 Switch，并已附加到游戏")
+        self._mem_reset()      # 不自动读 main，等用户自己跳转
+        if self.watch:
+            self.watch_refresh()   # 连接前就加过的监视项，连上后自动补读
+        bid = getattr(self.n, "bid", "")      # 后端能直接给就不用扫
+        if bid:
+            self._bid_done(bid)
+        else:
+            self.root.after(120, self._bid_scan)
+        self._refresh_tab_state()      # Watch 页签：模拟器才能点
+        if emu:
+            self.root.after(2500, self._memmap_auto_refresh)   # 游戏还在加载，稍后再刷几次
 
-        self.run(lambda: self.n.prepare(resume=True), done, "附加并枚举映射…", on_error=fail)
+    def _attach_fail(self, msg):
+        self.status.config(text="× " + msg.splitlines()[0])
+        self.n = None
+        self._lock_conn(False)
+        self._emu_scope(False)
+        self.info.config(text="未连接")
+        self._refresh_tab_state()
+        messagebox.showerror("附加失败", msg + "\n\n" +
+                             "\n".join(getattr(self.n, "diag", []) if self.n else []))
 
     def disconnect(self):
         if self.n:
+            try:
+                if getattr(self.n, "watch_supported", lambda: False)():
+                    self.n.watch_stop()
+            except (OSError, NxError):
+                pass
             try:
                 self.n.close()
             except OSError:
@@ -5222,9 +7885,10 @@ class App(object):
         if label is not None:
             label.config(text="BID -")
         self._mem_reset()
-        self.b_conn.config(state="normal")
-        self.b_disc.config(state="disabled")
+        self._lock_conn(False)
+        self._emu_scope(False)
         self.info.config(text="未连接")
+        self._refresh_tab_state()
         self.status.config(text="已断开" + (
             "（%d 条临时金手指没来得及还原）" % was_on if was_on else ""))
 
@@ -5241,6 +7905,11 @@ class App(object):
         finally:
             try:
                 if self.n:
+                    if getattr(self.n, "watch_supported", lambda: False)():
+                        try:
+                            self.n.watch_stop()      # 先停观察点，不然游戏会停在断点上
+                        except (OSError, NxError):
+                            pass
                     self.n.close()
             except (OSError, NxError):
                 pass
@@ -5277,6 +7946,50 @@ class App(object):
         self.refresh_region_table()
         self.on_scope()
 
+    def memmap_refresh(self, quiet=False):
+        """重新枚举映射表（游戏加载中映射会陆续多出，手动刷一下或连接后自动刷几次）"""
+        if not self.n:
+            if not quiet:
+                self.status.config(text="先连接")
+            return
+        if getattr(self, "_scanning", False) or getattr(self, "ptr_busy", False):
+            return
+        old = len(self.regions or [])
+
+        def job():
+            try:
+                return self.n.all_regions(refresh=True)      # 模拟器：强制重枚举
+            except TypeError:                                # 实机：本来就每次都现查
+                return self.n.all_regions()
+
+        def done(regs):
+            self.regions = regs
+            self.refresh_scopes()
+            n_now = len(regs)
+            if not quiet or n_now != old:
+                self.status.config(text="映射已刷新：%d 段%s"
+                                        % (n_now, "" if n_now == old else
+                                           "（之前 %d 段）" % old))
+
+        self.run(job, done, None if quiet else "刷新映射…", on_error=lambda m: None)
+
+    def _memmap_auto_refresh(self, left=6, stable=0):
+        """刚连上时游戏还在加载（着色器、模块），隔几秒自动再刷几次；两次不变就停。"""
+        if not self.n:
+            return
+        before = len(self.regions or [])
+        self.memmap_refresh(quiet=True)
+
+        def tick():
+            if not self.n or left <= 1:
+                return
+            after = len(self.regions or [])
+            s = stable + 1 if after == before else 0
+            if s < 2:                     # 还在长就继续刷，稳定两轮就收手
+                self.root.after(3000, lambda: self._memmap_auto_refresh(left - 1, s))
+
+        self.root.after(600, tick)
+
     def refresh_region_table(self):
         self.meminfo.delete(*self.meminfo.get_children())
         self._region_rows = []
@@ -5293,6 +8006,8 @@ class App(object):
 
     def _typed(self, ev=None):
         """手改了起/止就把它当成新的 Range，之后切走再切回不会丢。"""
+        if self._emu:
+            return
         try:
             lo = int(self.lo.get().strip(), 16)
             hi = int(self.hi.get().strip(), 16)
@@ -5316,7 +8031,9 @@ class App(object):
         self.region_menu.tk_popup(ev.x_root, ev.y_root)
 
     def _apply_range(self, lo, hi):
-        if self._locked:
+        if self._locked or self._emu:
+            if self._emu:
+                self.status.config(text="模拟器上固定搜「全部可读写」，不用选范围")
             return
         self.scope.set(SC_RANGE)
         self._picked = (lo, hi)
@@ -5374,6 +8091,8 @@ class App(object):
         sel = self.meminfo.selection()
         if not sel:
             return
+        if self._emu:          # 模拟器上不选范围，点一行只当是看看
+            return
         try:
             r = self._region_rows[int(sel[0])]
         except (IndexError, ValueError):
@@ -5391,6 +8110,7 @@ class App(object):
         if not iid:
             return
         self.tree.selection_set(iid)
+        self._sync_watch_items()
         self.hit_menu.tk_popup(ev.x_root, ev.y_root)
 
     def copy_hit_addr(self):
@@ -5398,8 +8118,7 @@ class App(object):
         if not sel:
             return
         a = self.tree.item(sel[0], "values")[0]
-        self.root.clipboard_clear()
-        self.root.clipboard_append(a)
+        self.copy_text(a)
         self.status.config(text="已复制地址 %s" % a)
 
     def on_scope(self):
@@ -5489,11 +8208,12 @@ class App(object):
             pass
 
     def _lock_scope(self, locked):
-        """首次搜索后范围也不能再改，直到重置。"""
+        """首次搜索后范围也不能再改，直到重置；模拟器上则一直是灰的。"""
+        frozen = bool(locked) or getattr(self, "_emu", False)
         try:
-            self.scope.config(state="disabled" if locked else "readonly")
-            self.lo.config(state="disabled" if locked else "normal")
-            self.hi.config(state="disabled" if locked else "normal")
+            self.scope.config(state="disabled" if frozen else "readonly")
+            self.lo.config(state="disabled" if frozen else "normal")
+            self.hi.config(state="disabled" if frozen else "normal")
         except tk.TclError:
             pass
 
@@ -5544,20 +8264,27 @@ class App(object):
 
         # HEX 勾选单向同步到结果表的 HEX 显示（不改反向）
         self.res_hex.set(bool(self.is_hex.get()))
+        fkind = self._is_float()      # 先在主线程把控件值读出来，线程里不碰 Tk
+        align = bool(self.align.get())
         self._locked = True
         self._lock_type(True)        # 类型锁死，避免后续再次搜索对不上
         self._lock_scope(True)
 
         def job():
+            self.n.last_search_note = ""
+            sf = getattr(self.n, "search_first", None)   # PC connect：服务端扫
+            if sf is not None:
+                return sf(size, value, cond, value2, fkind,
+                          stop=lambda: self.stop, progress=self.progress,
+                          align=align)
             try:
                 self.n.pause()
             except NxError:
                 pass
             try:
                 return search(self.n, ws, size, value, cond, value2,
-                              align=bool(self.align.get()),
-                              progress=self.progress, stop=lambda: self.stop,
-                              fkind=self._is_float())
+                              align=align, progress=self.progress,
+                              stop=lambda: self.stop, fkind=fkind)
             finally:
                 try:
                     self.n.resume()
@@ -5573,8 +8300,12 @@ class App(object):
             self.page_no = 0
             self.hits = hits
             self.show_hits(size, vals)
-            self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%d 段 / %s）"
-                        % (len(hits), len(ws), mb(sum(b - a for a, b in ws)))))
+            note = getattr(self.n, "last_search_note", "")
+            if note:
+                self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%s）" % (len(hits), note)))
+            else:
+                self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%d 段 / %s）"
+                            % (len(hits), len(ws), mb(sum(b - a for a, b in ws)))))
 
         def fail(msg):
             self._scan_state(False)
@@ -6101,8 +8832,7 @@ class App(object):
             self.status.config(text="还没算出结果")
             return
         s = "0x%X" % self._ptr_result
-        self.root.clipboard_clear()
-        self.root.clipboard_append(s)
+        self.copy_text(s)
         self.status.config(text="已复制 %s" % s)
 
     def goto_ptr(self):
@@ -6134,6 +8864,13 @@ class App(object):
         def read64(a):
             d, err = self.n.read(a, 8)
             if err or len(d) < 8:
+                emu = getattr(self.n, "is_emu", False)
+                if emu and not self.n.mapped(a, 8):
+                    raise ValueError(
+                        "读 0x%X 失败：这个地址没有被映射。\n\n"
+                        "先看 main 地址对不对（现在 main:0x%X）—— 不同的游戏 / 不同的\n"
+                        "版本，main+偏移 里的偏移量不一样，换游戏要重新找偏移。"
+                        % (a, getattr(self.n, "main_addr", 0)))
                 raise ValueError("读 0x%X 失败%s"
                                  % (a, "：" + Nx.rc_text(err) if err else ""))
             return struct.unpack("<Q", d[:8])[0]
@@ -6214,6 +8951,8 @@ class App(object):
 
     def _auto_once(self):
         """两个页面各自一个开关，互不干扰；只刷当前看得见的那一页。"""
+        if self._can_watch():
+            self._xwatch_poll()
         if not self.n:
             return
         tab = self.nb.select()
@@ -6286,6 +9025,8 @@ class App(object):
     def do_pause(self):
         if not self.n:
             return
+        if getattr(self.n, "watch_running", False):
+            self.xwatch_stop()          # 观察点自己会反复停/放行，先收掉
         self.run(self.n.pause,
                  lambda rc: self.status.config(text="已暂停" if not rc else "暂停失败"),
                  "暂停…")
@@ -6389,17 +9130,23 @@ class App(object):
         win.title("内存查看")
         mv = self.conf.get("memview")
         h = 700
+        w = MEM_WIN_W
         if isinstance(mv, dict):
             try:
                 h = int(str(mv.get("size", "")).split("x")[1])
             except (ValueError, IndexError):
                 h = 700
-        self.conf["memview"] = {"size": "670x%d" % h}
-        save = self._dialog(win, "memview", "670x%d" % h)
+            try:                     # 以前存的更宽就听它的
+                w = max(w, int(str(mv.get("size", "")).split("x")[0]))
+            except (ValueError, IndexError):
+                pass
+        self.conf["memview"] = {"size": "%dx%d" % (w, h)}
+        save = self._dialog(win, "memview", "%dx%d" % (w, h))
         win.resizable(False, True)        # 宽度锁死，只能拉高
         win.lift()
         st = {"addr": self.cur or 0, "top": self.cur or 0, "busy": False, "data": b"",
-              "sel_a": None, "sel_b": None, "edited": set()}
+              "sel_a": None, "sel_b": None, "edited": set(),
+              "flash": {}, "prev": None, "last": 0.0}
 
         def close():
             save()
@@ -6442,6 +9189,12 @@ class App(object):
                    command=lambda: go(0x1000)).pack(side="left", padx=4)
         auto = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="自动刷新", variable=auto).pack(side="left", padx=(12, 0))
+        auto_ms = ttk.Entry(bar, width=5)
+        auto_ms.insert(0, "500")
+        auto_ms.pack(side="left", padx=(2, 0))
+        ttk.Label(bar, text="ms").pack(side="left", padx=(2, 0))
+        Tip(auto_ms, "自动刷新间隔（毫秒），和主内存页一样（最小 50）。\n"
+                     "变化的字节会闪绿 %.1f 秒" % FLASH_SEC)
         ttk.Checkbutton(bar, text="切换端序", variable=self.m_big,
                         command=self._on_endian).pack(side="left", padx=(10, 0))
 
@@ -6463,6 +9216,26 @@ class App(object):
         sb.pack(side="right", fill="y")
         body.tag_configure("hl", background=SEL_BG, foreground="#ffffff")
         body.tag_configure("edit", background="#7a4a00", foreground="#ffd479")
+        body.tag_configure("chg", background="#12572a", foreground="#a6f3b0")   # 和主内存页同一个绿
+
+        def flash_apply():
+            """把变了的那几个字节标绿，到时自动消失（和主内存页一致）。"""
+            body.tag_remove("chg", "1.0", "end")
+            if not st["flash"]:
+                return
+            now = time.time()
+            st["flash"] = {a: t for a, t in st["flash"].items() if t > now}
+            base = st["addr"]
+            data = st.get("data") or b""
+            rev = big()
+            for a in st["flash"]:
+                off = a - base
+                if 0 <= off < len(data):
+                    ln, k = off // 16 + 1, off % 16
+                    if rev:
+                        k = 15 - k
+                    body.tag_add("chg", "%d.%d" % (ln, HEX_START + 3 * k),
+                                 "%d.%d" % (ln, HEX_START + 3 * k + 2))
 
         def render(data, center=False):
             addr = st["addr"]
@@ -6493,6 +9266,14 @@ class App(object):
                     body.tag_add("edit", "%d.%d" % (ln, HEX_START + 3 * k),
                                  "%d.%d" % (ln, HEX_START + 3 * k + 2))
             body.config(state="disabled")
+            if st["prev"] is not None and len(st["prev"]) == len(data):
+                now = time.time()
+                prev, fl = st["prev"], st["flash"]
+                for i, b in enumerate(data):
+                    if prev[i] != b:
+                        fl[addr + i] = now + FLASH_SEC
+            st["prev"] = data
+            flash_apply()
             if center:
                 body.update_idletasks()
                 if len(data) > 0x1000:
@@ -6641,15 +9422,13 @@ class App(object):
             if not txt:
                 self.status.config(text="先在弹窗里拖选一段 HEX")
                 return
-            self.root.clipboard_clear()
-            self.root.clipboard_append(txt)
+            self.copy_text(txt)
             self.status.config(text="已复制 HEX：%s%s"
                                     % (txt[:48], "…" if len(txt) > 48 else ""))
 
         def copy_addr():
             a = st["sel_a"] if st["sel_a"] is not None else st["addr"]
-            self.root.clipboard_clear()
-            self.root.clipboard_append(addr_plain(a))
+            self.copy_text(addr_plain(a))
             self.status.config(text="已复制地址 %s" % addr_plain(a))
 
         def cur_addr():
@@ -6671,6 +9450,9 @@ class App(object):
         menu.add_command(label="复制地址", command=copy_addr)
         menu.add_command(label="添加到监视列表", command=menu_watch)
         menu.add_command(label="制作金手指…", command=menu_cheat)
+        menu.add_command(label="谁读写了这个地址",
+                         command=lambda: self.who_watched(cur_addr()),
+                         state="normal" if self._can_watch() else "disabled")
         menu.add_separator()
         menu.add_command(label="寻找指针",
                          command=lambda: self._mv_goto_ptr(
@@ -6716,12 +9498,19 @@ class App(object):
         def tick():
             if not win.winfo_exists():
                 return
-            if auto.get():
+            try:
+                ms = self._ms(auto_ms)
+            except Exception:                 # noqa: BLE001
+                ms = 500
+            now = time.time()
+            if auto.get() and now - st["last"] >= ms / 1000.0:
+                st["last"] = now
                 draw()
-            win.after(700, tick)
+            flash_apply()                     # 绿标到点就消失
+            win.after(120, tick)
 
         draw(center=True)
-        win.after(700, tick)
+        win.after(120, tick)
         def apply_patch(addr, data):
             """主页面改了字节，同步到弹窗（同一页才看得见）。"""
             if not win.winfo_exists():
@@ -6912,8 +9701,7 @@ class App(object):
         text = box.get("1.0", "end").strip()
         if not text:
             return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
+        self.copy_text(text)
         self.status.config(text="已复制选中内容（%d 行）" % len(text.splitlines()))
 
     def _show_sel(self, addr=None):
