@@ -12,10 +12,10 @@
 <img src="https://github.com/Ruimusume/SwitchRAM-Search/blob/main/Switch%20RAM%20Search.png?raw=true" />
 
 # 使用方法
-## Swtich主机
+### Swtich主机
 1.Swtich放入解压的054e4f4558454000文件开启Noexes端口；<br>
 2.填入Switch连接的IP点 连接 即可；<br>
-## 模拟器
+### 模拟器
 1.设置模拟器GDB端口为6543；<br>
 2.模拟器加载游戏ROM；<br>
 3.打开工具 点 连接模拟器；<br>
