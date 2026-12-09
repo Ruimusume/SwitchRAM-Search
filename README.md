@@ -1,4 +1,4 @@
-<img width="290" height="23" alt="image" src="https://github.com/user-attachments/assets/2a9282c3-450c-41a5-bb3e-6938dd0d3b84" /># Switc RAM Search
+# Switc RAM Search
 ![Github latest downloads](https://img.shields.io/github/downloads/Ruimusume/SwitchRAM-Search/total.svg)<br>
 这是Python语言，用Noexes端口连接Switch找数值做金手指的工具；<br>
 结合了[Noexes](https://github.com/tomvita/Noexes)、[PointerSearcher-SE](https://github.com/tomvita/PointerSearcher-SE)、[Breeze Studio](https://github.com/tomvita/Breeze-Studio)的工具特征；
