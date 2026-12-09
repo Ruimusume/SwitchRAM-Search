@@ -70,8 +70,9 @@
 可直接做ASM钩子金手指；<br>
 
 ## Code
-寄存器查看，暂时不具备断点和反编译查看功能；<br>
+寄存器查看；<br>
 可直接做ASM钩子金手指；<br>
+py运行需安装库 ``pip install capstone keystone-engine``
 
 ## 文件结构
 
