@@ -65,6 +65,7 @@ def disasm_one(raw, addr=0):
 
 APP_NAME = "Switch RAM Search (Noexes / Emu)"
 APP_VER = "1.2.1"
+CHEAT_HOLD_MS = 300     # 勾选后每隔这么久重写一次（锁值）
 try:
     sys.setswitchinterval(0.001)   # GIL 每 1 ms 轮转一次，搜索时界面才不卡死
 except (AttributeError, ValueError):
@@ -100,7 +101,7 @@ def resource_path(rel):
 
 DEFAULT_IP = "192.168.0.0"
 PTRDIR = os.path.join(HERE, "ptr")      # 搜索历史：每个游戏一份，自动追加
-READ_CHUNK = 0x200000
+READ_CHUNK = 0x1000000     # 实机一次要 16 MB（服务端本来是 8 KB 流式回，实测 16 MB 最快）
 # 指针扫描默认参数（对齐 Breeze：search_range / last_range / num_offsets / depth）
 # 对齐 Breeze 的 ptrscan：depth / maxoff / maxnodes（默认 4 / 0x800 / 40000）
 # 它没有「每节点候选数」，也没有「末跳单独限制」——hexmaxoff 对每一跳都一样
@@ -711,7 +712,12 @@ class Nx(object):
             addr += n
         return ""
 
-    def read_spans(self, addrs, size, window=0x1000, progress=None):
+    def read_spans(self, addrs, size, window=0x10000, progress=None):
+        """批量读一批地址（再次筛选用）。
+
+        window 是一次 READ 最多盖多宽。实机每个 READ 要一次网络往返（~44 ms），
+        跟读多少字节关系不大：4 KB 窗口实测 62 个/秒，64 KB 窗口 914 个/秒。
+        """
         out = {}
         pending = sorted(set(addrs))
         i = 0
@@ -2596,10 +2602,26 @@ def search(n, windows, size, value, cond=C_EQ, value2=None, align=True,
     needle = pack_val(value, size, fkind) if cond in (C_EQ, C_BTW) else None
     hits = []
     vals = {}
-    total = sum(b - a for a, b in windows)
+    # 实机一次 READ 跨段会整段失败（服务端 rm 到边界就 break），
+    # 之后只能 4 KB 一块地试，实测能把 8 MB 拖成 70 秒。
+    # 所以先按映射表把窗口切成「段内」的小段，读的时候永不跨段。
+    segs = []
+    try:
+        rl = sorted((r.addr, r.end) for r in n.all_regions() if r.readable)
+    except (NxError, OSError, AttributeError):
+        rl = None
+    if rl:
+        for a, b in windows:
+            for ra, rb in rl:
+                lo, hi = max(a, ra), min(b, rb)
+                if hi > lo:
+                    segs.append((lo, hi))
+    else:
+        segs = list(windows)
+    total = sum(b - a for a, b in segs)
     done = 0
     step = size if align else 1
-    for a, b in windows:
+    for a, b in segs:
         for addr, data in iter_blocks(n, a, b, stop):
             if cond == C_EQ:
                 i = data.find(needle)
@@ -4108,6 +4130,7 @@ class App(object):
         self.q = queue.Queue()
         self._prog_lock = threading.Lock()
         self._prog_t = 0.0
+        self._prog_start = 0.0
         root.title("%s v%s - by露易娘" % (APP_NAME, APP_VER))
         _icon = resource_path(os.path.join("img", "app.ico"))   # 窗口 / 任务栏 / 弹窗都用 img\app.ico
         if os.path.exists(_icon):
@@ -6254,6 +6277,54 @@ class App(object):
         if 0 <= i < len(self.cheats):
             self.cheat_toggle(i)
 
+    def _cheat_hold_start(self):
+        """勾选后开始定时重写（锁值）。"""
+        if getattr(self, "_cheat_hold_job", None):
+            return
+        self._cheat_hold_job = self.root.after(CHEAT_HOLD_MS, self._cheat_hold_tick)
+
+    def _cheat_hold_stop(self):
+        job = getattr(self, "_cheat_hold_job", None)
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except (tk.TclError, ValueError):
+                pass
+        self._cheat_hold_job = None
+
+    def _cheat_hold_tick(self):
+        """每 CHEAT_HOLD_MS 把启用中的金手指重写一遍；写的时候不转后台线程，
+        因为一条金手指通常只有 1~3 处写入（模拟器锥毫秒，实机一个来回）。"""
+        self._cheat_hold_job = None
+        if not self.n:
+            return
+        acts = [c for c in self.cheats if c.get("on")]
+        if not acts:
+            return
+        if getattr(self, "_cheat_hold_busy", False):
+            self._cheat_hold_job = self.root.after(CHEAT_HOLD_MS, self._cheat_hold_tick)
+            return
+        self._cheat_hold_busy = True
+        n = self.n
+
+        def job():
+            try:
+                for c in acts:
+                    if not c.get("on"):        # 刚好被取消勾选
+                        continue
+                    writes = cheat_writes(c["lines"], n.read,
+                                          getattr(n, "main_addr", 0),
+                                          getattr(n, "heap_addr", 0))
+                    for addr, size, value in writes:
+                        n.write(addr, pack(value, size))
+            except (NxError, OSError, ValueError):
+                pass
+            finally:
+                self._cheat_hold_busy = False
+
+        threading.Thread(target=job, daemon=True).start()
+        self._cheat_hold_job = self.root.after(CHEAT_HOLD_MS, self._cheat_hold_tick)
+
     def cheat_toggle(self, i):
         c = self.cheats[i]
         if not self.n:
@@ -6261,13 +6332,16 @@ class App(object):
             return
         if c.get("on"):
             saved = list(c.get("saved") or [])
+            c["on"] = False        # 先停锁，免得锁值线程把刚还原的值又写回去
+            self.cheat_render()
+            if not any(x.get("on") for x in self.cheats):
+                self._cheat_hold_stop()
 
             def job():
                 _cheat_restore(self.n, saved)
                 return len(saved)
 
             def done(n):
-                c["on"] = False
                 c["saved"] = None
                 self.cheat_render()
                 self.status.config(text="已关闭 %s，还原了 %d 处" % (c["name"], n))
@@ -6283,8 +6357,10 @@ class App(object):
                 c["on"] = True
                 c["saved"] = saved
                 self.cheat_render()
-                self.status.config(text="已应用 %s（%d 处写入），取消勾选可还原"
-                                       % (c["name"], len(saved)))
+                self._cheat_hold_start()
+                self.status.config(
+                    text="已锁定 %s（%d 处写入，每 %.1f 秒重写一次），取消勾选还原"
+                         % (c["name"], len(saved), CHEAT_HOLD_MS / 1000.0))
             self.run(job, done, "应用 %s…" % c["name"],
                      on_error=lambda m: messagebox.showerror("应用", m))
 
@@ -9087,16 +9163,20 @@ class App(object):
         self.root.after(60, self.pump)
 
     def progress(self, done, total, extra=0):
-        """进度回调（可能来自多个线程）：限到 10 次/秒，否则主线程光刷界面就卡死。"""
+        """进度回调（可能来自多个线程）：限到 10 次/秒，否则主线程光刷界面就卡死。
+
+        带上「已经跑了多少秒」，长任务看着有数。
+        """
         now = time.time()
         with self._prog_lock:
             if now - self._prog_t < 0.1:
                 return
             self._prog_t = now
+        sec = now - (self._prog_start or now)
         self.q.put(("prog", 100.0 * done / max(1, total),
-                    "%.1f / %.1f MB   %.0f%%   命中 %d"
+                    "%.1f / %.1f MB   %.0f%%   命中 %d   已用 %.0f 秒"
                     % (done / (1 << 20), total / (1 << 20),
-                       100.0 * done / max(1, total), extra)))
+                       100.0 * done / max(1, total), extra, sec)))
 
     # ---- 连接
     def connect(self):
@@ -9262,6 +9342,7 @@ class App(object):
                 pass
         self.n = None
         self.bid = ""
+        self._cheat_hold_stop()
         was_on = sum(1 for c in self.cheats if c.get("on"))
         for c in self.cheats:
             c["on"] = False
@@ -9723,11 +9804,14 @@ class App(object):
             self.hits = hits
             self.show_hits(size, vals)
             note = getattr(self.n, "last_search_note", "")
+            sec = time.time() - (self._prog_start or time.time())
             if note:
-                self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%s）" % (len(hits), note)))
+                self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%s，共 %.1f 秒）"
+                            % (len(hits), note, sec)))
             else:
-                self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%d 段 / %s）"
-                            % (len(hits), len(ws), mb(sum(b - a for a, b in ws)))))
+                self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%d 段 / %s，共 %.1f 秒）"
+                            % (len(hits), len(ws), mb(sum(b - a for a, b in ws)), sec)))
+            self.count.config(text="候选 %d（%.1f 秒）" % (len(hits), sec))
 
         def fail(msg):
             self._scan_state(False)
@@ -9736,8 +9820,9 @@ class App(object):
 
         self.stop = False
         self.prog["value"] = 0
+        self._prog_start = time.time()
         self._scan_state(True)
-        self.run(job, done, "搜索中…", on_error=fail)
+        self.run(job, done, "搜索中…（已用 0 秒）", on_error=fail)
 
     def show_hits(self, size, vals=None):
         """只渲染当前页；值先显 ?，再后台补上本页的值。"""
@@ -10114,8 +10199,10 @@ class App(object):
                 part = old[i0:i0 + 256]
 
                 def part_prog(d, t, i0=i0):
+                    sec = time.time() - (self._prog_start or time.time())
                     self.q.put(("prog", 100.0 * (i0 + d) / max(1, n_old),
-                                "再次筛选 %d / %d　剩 %d" % (i0 + d, n_old, len(keep))))
+                                "再次筛选 %d / %d　剩 %d　已用 %.0f 秒"
+                                % (i0 + d, n_old, len(keep), sec)))
 
                 got = self.n.read_spans(part, size, progress=part_prog)
                 for a in part:
@@ -10146,8 +10233,9 @@ class App(object):
                         keep.append(a)
                         read[a] = raw
                 self.q.put(("prog", 100.0 * min(i0 + 256, n_old) / max(1, n_old),
-                            "再次筛选 %d / %d　剩 %d"
-                            % (min(i0 + 256, n_old), n_old, len(keep))))
+                            "再次筛选 %d / %d　剩 %d　已用 %.0f 秒"
+                            % (min(i0 + 256, n_old), n_old, len(keep),
+                               time.time() - (self._prog_start or time.time()))))
             return keep, read
 
         def done(r):
@@ -10158,7 +10246,10 @@ class App(object):
             self._vals = read
             self.hits = keep
             self.show_hits(size, read)
-            self.q.put(("prog", 100.0, "再次筛选：剩 %d 个" % len(keep)))
+            sec = time.time() - (self._prog_start or time.time())
+            self.q.put(("prog", 100.0, "再次筛选：剩 %d 个（共 %.1f 秒）"
+                        % (len(keep), sec)))
+            self.count.config(text="候选 %d（%.1f 秒）" % (len(keep), sec))
 
         def fail(msg):
             self._scan_state(False)
@@ -10166,8 +10257,9 @@ class App(object):
 
         self.stop = False
         self.prog["value"] = 0
+        self._prog_start = time.time()
         self._scan_state(True)
-        self.run(job, done, "再次筛选…", on_error=fail)
+        self.run(job, done, "再次筛选…（已用 0 秒）", on_error=fail)
 
     def open_hit(self):
         sel = self.tree.selection()
