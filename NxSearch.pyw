@@ -102,8 +102,11 @@ DEFAULT_IP = "192.168.0.0"
 PTRDIR = os.path.join(HERE, "ptr")      # 搜索历史：每个游戏一份，自动追加
 READ_CHUNK = 0x200000
 # 指针扫描默认参数（对齐 Breeze：search_range / last_range / num_offsets / depth）
-PTR_DEPTH, PTR_RANGE, PTR_LAST = 4, 0x800, 0x100
-PTR_NUM, PTR_MAXNODE = 1, 10000
+# 对齐 Breeze 的 ptrscan：depth / maxoff / maxnodes（默认 4 / 0x800 / 40000）
+# 它没有「每节点候选数」，也没有「末跳单独限制」——hexmaxoff 对每一跳都一样
+PTR_DEPTH, PTR_RANGE = 4, 0x800
+PTR_MAXNODE = 40000
+PTR_NUM = 1                   # 旧配置兼容用，逻辑里已经不看它了
 PTR_BUDGET, PTR_CHAINS = 120, 50
 TAB_PINK = "#FF346F"            # 选中页签 / 列表选中的主色（统一色系）
 MEM_WIN_W = 710                  # 弹窗内存查看的宽度（工具条一行放得下）
@@ -1506,52 +1509,23 @@ class GdbNx(object):
         """上次异常退出可能把观察点 / 断点留在模拟器里（游戏一跑就停）——这里先清掉。"""
         c = getattr(self, "stale_watch", None)
         brk = [a for a in (getattr(self, "stale_breaks", None) or []) if a]
-        orig_tab = getattr(self, "stale_break_orig", None) or {}
-        if ((not c or not isinstance(c, dict) or not c.get("addr"))
-                and not brk and not orig_tab):
+        if (not c or not isinstance(c, dict) or not c.get("addr")) and not brk:
             return
         try:
             with self.lock:
                 self.sock.sendall(b"\x03")
                 self._read_packet_timeout(0.3)
-                orig_tab = getattr(self, "stale_break_orig", None) or {}
                 fixed = 0
                 for a in brk:            # 断点：z0 恢复原指令；换过连接时 eden 会回 E01
                     r = self._quiet_command("z0,%x,4" % a, timeout=0.8)
                     if r.startswith("OK"):
                         fixed += 1
                         continue
-                    hexw = orig_tab.get("%X" % a) or orig_tab.get(hex(a))
-                    if hexw:
-                        try:                     # 断点表随连接丢了，直接写回原指令
-                            self.write(a, bytes.fromhex(hexw))
-                            fixed += 1
-                        except (NxError, OSError):
-                            pass
                 if c and isinstance(c, dict) and c.get("addr"):
                     for size in (1, 2, 4, 8):
                         for op in ("z2", "z3"):
                             self._quiet_command("%s,%x,%d" % (op, c["addr"], size),
                                                 timeout=0.8)
-                # breaks 列表丢了（比如上次是更早的版本）但 break_orig 还记着：
-                # 内存里确实还是 brk 的才算残留，才写回，不碰正常指令
-                for k, hexw in orig_tab.items():
-                    try:
-                        a = int(str(k), 16)
-                    except ValueError:
-                        continue
-                    if a in brk:
-                        continue
-                    try:
-                        d, err = self.read(a, 4)
-                    except (OSError, NxError):
-                        continue
-                    if not err and d[:4] == b"\x00\x00\x20\xd4":
-                        try:
-                            self.write(a, bytes.fromhex(hexw))
-                            self.diag.append("写回了残留的断点 0x%X" % a)
-                        except (NxError, OSError):
-                            pass
                 self._send("c")
             if brk:
                 self.diag.append("清掉了上次遗留的 %d 个断点" % len(brk))
@@ -1561,7 +1535,6 @@ class GdbNx(object):
             pass
         self.stale_watch = None
         self.stale_breaks = None
-        self.stale_break_orig = None
 
     def watch_stop(self):
         self._watch_stop.set()
@@ -1766,56 +1739,53 @@ class GdbNx(object):
 
 
 # ====================================================================== 指针对扫描（两个模拟器后端共用）
-def ptr_slot_re(lo, hi):
-    """8 字节对齐、值落在 [lo, hi) 的候选 → (正则, 从槽首到匹配点的偏移)。
-
-    取最高的那个「两端不同的字节」当分界：高位字节固定，那个字节给成字符集，
-    于是堆里绝大多数零页不会匹配，re.finditer 在 C 里跑完整段。
-    """
+def ptr_slot_col(lo, hi):
+    """返回 (字节序号 k, 该字节的最小值 a, 最大值 b)：用来抽列预筛。"""
     if hi <= lo:
-        return None, 0
+        return None, 0, 0
     for k in range(7, -1, -1):
         a = (lo >> (8 * k)) & 0xFF
         b = ((hi - 1) >> (8 * k)) & 0xFF
         if a != b:
             break
     else:
-        return None, 0
+        return None, 0, 0
     if b - a > 63:
-        return None, 0
-    head = b"(?:" + b"|".join(re.escape(bytes([x]))
-                                 for x in range(a, b + 1)) + b")"
-    top = bytes((lo >> (8 * i)) & 0xFF for i in range(k + 1, 8))
-    return re.compile(head + re.escape(top)), k
+        return None, 0, 0
+    return k, a, b
 
 
 def ptr_scan_block(data, base, terms, wide, buf):
-    """按 4 MB 小块扫：全零的小块直接跳过（堆里 97% 都是全零）。"""
+    """扫一块内存，把「值落在 main / heap 里的 8 字节槽」收进 buf。
+
+    做法：先把这个块里每个 8 字节槽的某一字节抽成一列（data[k::8]），
+    用 translate 标出可能命中的位置，再用 memchr 找这些位置。
+    —— 比 re.finditer 在字节流里扫快 3~4 倍（实测 232 MB/s → 800+ MB/s）。
+    """
     unpack = struct.unpack_from
-    SUB = 0x400000
-    for off0 in range(0, len(data), SUB):
-        part = data[off0:off0 + SUB]
-        if len(part) >= 8 and part.count(0) == len(part):
+    for lo, hi, k, tbl in terms:
+        col = data[k::8]
+        if not col:
             continue
-        pbase = base + off0
-        for lo, hi, rx, span in terms:
-            limit = len(part) - 7
-            if limit <= 0:
-                continue
-            for m in rx.finditer(part, 0, limit):
-                off = m.start() - span
-                if off < 0 or (pbase + off) & 7:
-                    continue
-                v = unpack("<Q", part, off)[0]
-                if lo <= v < hi:
-                    buf.append(pbase + off)
-                    buf.append(v)
+        mask = col.translate(tbl)
+        pos = mask.find(1)
+        add = buf.append
+        while pos >= 0:
+            off = pos * 8
+            v = unpack("<Q", data, off)[0]
+            if lo <= v < hi:
+                add(base + off)
+                add(v)
+            pos = mask.find(1, pos + 1)
+    if wide:                               # 区间太宽没法抽列，退回逐槽
+        limit = len(data) - 7
         for lo, hi in wide:
-            for off in range((-pbase) & 7, len(part) - 7, 8):
-                v = unpack("<Q", part, off)[0]
+            for off in range(0, max(0, limit), 8):
+                v = unpack("<Q", data, off)[0]
                 if lo <= v < hi:
-                    buf.append(pbase + off)
+                    buf.append(base + off)
                     buf.append(v)
+    time.sleep(0)                          # 每块让出一次 GIL，界面不被拖住
 
 
 def ptr_flush_pairs(buf, phase, on_block):
@@ -1839,11 +1809,12 @@ def scan_ptr_ranges(read, regs, mlo, mhi, hlo, hhi,
     ranges = [(a, b) for a, b in ((mlo, mhi), (hlo, hhi)) if b > a]
     terms, wide = [], []
     for lo, hi in ranges:
-        rx, span = ptr_slot_re(lo, hi)
-        if rx is None:
+        k, a, b = ptr_slot_col(lo, hi)
+        if k is None:
             wide.append((lo, hi))
         else:
-            terms.append((lo, hi, rx, span))
+            tbl = bytes(1 if a <= i <= b else 0 for i in range(256))
+            terms.append((lo, hi, k, tbl))
     note = "有区间太大，退回逐槽扫（会慢）" if wide else ""
     total = 0
     aborted = False
@@ -2032,6 +2003,8 @@ class FastNx(GdbNx):
 
     is_emu = True
     kind_name = "模拟器·直读"
+    # 抓指针对时不用停游戏：我们是 ReadProcessMemory 直读镜像，不经过 GDB 包
+    pause_for_dump = False
     PROC_NAMES = ("eden.exe", "yuzu.exe", "lichii.exe", "eglantine.exe",
                   "ryujinx.exe", "sudachi.exe", "suyu.exe")
     CHUNK = 0x2000000            # 搜索时一块 32 MB
@@ -2279,9 +2252,35 @@ class FastNx(GdbNx):
         mlo, mhi = self.main_addr, self.main_addr + self.main_size
         hlo, hhi = self.heap_addr, self.heap_end
         mlo, mhi, hlo, hhi, total, rc, note = scan_ptr_ranges(
-            self.read, regs, mlo, mhi, hlo, hhi, on_block, progress, stop)
+            self._read_fast, regs, mlo, mhi, hlo, hhi, on_block, progress, stop)
         self.last_dump_note = note
         return mlo, mhi, hlo, hhi, total, rc
+
+    def _read_fast(self, addr, n):
+        """指针 dump 专用读：只走 RPM，读不到就二分跳过，绝不用 GDB。
+
+        以前用 self.read()，32 MB 块里有个洞就二分到 64 KB 再退 GDB，
+        实测 6.9 GB 花了 74 秒（93 MB/s）；改成只走直读后能到 GB/s 级。
+        """
+        d = self._rpm(addr, n)
+        if d is not None:
+            return d, 0
+        out = bytearray(n)
+        self._fill_rpm(addr, n, out, 0)
+        return bytes(out), 0
+
+    def _fill_rpm(self, addr, n, out, off):
+        """RPM 往 out 里填；不可读的页留 0（指针值不会是 0，不影响结果）。"""
+        d = self._rpm(addr, n)
+        if d is not None:
+            out[off:off + n] = d
+            return True
+        if n <= 0x10000:
+            return False
+        half = n // 2
+        a = self._fill_rpm(addr, half, out, off)
+        b = self._fill_rpm(addr + half, n - half, out, off + half)
+        return a or b
 
     # ---------- 值搜索（本地扫，字节级 find / 前缀正则）
     @staticmethod
@@ -2667,12 +2666,12 @@ def chain_text(base, offs, region="main"):
 
 
 def ptr_last_for(rng):
-    """从 main 进堆那一跳的偏移上限：跟着范围走，但最小 0x100。
+    """末跳偏移上限 = 每跳上限（Breeze 的 ptrscan 只有一个 hexmaxoff）。
 
-    0x100 就是 Breeze 的 last_range 默认值（它和 max offset 是两个独立参数）：
-    范围设成 800 这种小时，末段不会跟着降到 0x40，不然最后一跳稍大一点的链就被漏掉。
+    以前这里是 range//0x20（下限 0x100），会让「从 main 进堆」那一跳被卡死，
+    实测同一目标从 90 条掉到 2 条。现在统一返回 range。
     """
-    return max(PTR_LAST, rng // 0x20)
+    return rng
 
 
 def chain_key(base, offs):
@@ -2729,6 +2728,7 @@ class PtrIndex(object):
             out.append(src[i])
             if progress and not (k & 0x3FFFF):
                 progress(k, n)
+                time.sleep(0)      # 让出 GIL：6M 条排序/建索引阶段界面也要能刷
                 if stop and stop():
                     return len(out)
         starts.append(len(out))
@@ -2746,17 +2746,23 @@ class PtrIndex(object):
                 out.append((v, srcs[a]))
         return out
 
-    def expand(self, frontier, rng=PTR_RANGE, last=PTR_LAST, num=PTR_NUM,
-               maxnode=PTR_MAXNODE, blocked=None):
+    def expand(self, frontier, rng=PTR_RANGE, maxnode=PTR_MAXNODE,
+               num=None, blocked=None):
         """把一层 frontier 展开一层，返回 (下一层节点, 新成链)。
 
-        frontier 的元素是 (当前节点地址, 已确定的正向偏移, 走过的地址)；
-        成链表示“某个源落在 main”，这时才把链接住。blocked 里的候选被手动删掉了。
+        两种语义：
+          * num=None  —— Breeze 的 ptrscan：不限制每个节点留几个候选，
+                         只限制「这一层总共展开多少个节点」（hexmaxnodes）
+          * num=N     —— PointerSearcher-SE 的 Offset Num：每个节点只留最近的 N 个源
+        blocked 里的候选被手动删掉了。
         """
         mlo, mhi = self.main
         nxt, chains = [], []
         seen_next = set()
+        full = False
         for q, offs, hist in frontier:
+            if full:
+                break
             got = self.window(q - rng, q)
             if not got:
                 continue
@@ -2764,16 +2770,14 @@ class PtrIndex(object):
             mains, rest = [], []
             for v, s in got:
                 (mains if mlo <= s < mhi else rest).append((v, s))
-            # 先处理落在 main 的源：它们能直接成链，不该被堆里成百上千个
-            # 更近的候选挤掉（实测：堆里一跳窗口 10 万条，真源排第 1549）
+            # 先处理落在 main 的源：它们能直接成链
             for v, s in mains:
                 off = q - v
                 if blocked and (q, off, s) in blocked:
                     continue
                 if s == q or s in hist:
                     continue
-                if off <= last:                # 从 main 进来那一步单独限死
-                    chains.append((s - mlo, (off,) + offs))
+                chains.append((s - mlo, (off,) + offs))
             keep = 0
             for v, s in rest:
                 off = q - v
@@ -2781,18 +2785,19 @@ class PtrIndex(object):
                     continue
                 if s == q or s in hist:
                     continue
-                st = (s, (off,) + offs)
-                if st in seen_next:
+                if s in seen_next:             # 按地址去重（一层里一个节点只展开一次）
                     continue
-                seen_next.add(st)
+                seen_next.add(s)
                 nxt.append((s, (off,) + offs, hist + (s,)))
                 keep += 1
-                if keep >= num or keep >= maxnode:
+                if num is not None and keep >= num:      # 实机：每节点只留 N 个
+                    break
+                if len(nxt) >= maxnode:                  # 每层上限（hexmaxnodes）
+                    full = True
                     break
         return nxt, chains
 
-    def candidates(self, q, rng=PTR_RANGE, last=PTR_LAST, num=PTR_NUM,
-                   cap=800):
+    def candidates(self, q, rng=PTR_RANGE, num=None, cap=800):
         """给分析窗用：列出某个节点的候选（按展开时的顺序），标记哪些会被保留。"""
         mlo, mhi = self.main
         got = self.window(q - rng, q)
@@ -2801,22 +2806,23 @@ class PtrIndex(object):
         for v, s in got:
             off = q - v
             is_main = mlo <= s < mhi
-            kept = is_main and off <= last
-            if not is_main:
+            if is_main:
+                kept = True
+            else:
                 keep += 1
-                kept = keep <= num
+                kept = True if num is None else keep <= num
             out.append((q, off, s, is_main, kept))
             if len(out) >= cap:
                 break
         return out
 
-    def chains(self, target, depth=PTR_DEPTH, rng=PTR_RANGE, last=PTR_LAST,
-               num=PTR_NUM, maxnode=PTR_MAXNODE, budget=PTR_BUDGET,
-               limit=PTR_CHAINS, stop=None, progress=None):
+    def chains(self, target, depth=PTR_DEPTH, rng=PTR_RANGE,
+               maxnode=PTR_MAXNODE, budget=PTR_BUDGET,
+               limit=PTR_CHAINS, stop=None, progress=None, num=None):
         """从 target 反向跳回 main；返回 [(main 内偏移, (o1, o2, ...)), ...]。
 
-        按层推进（BFS），所以先出现的链一定更短；num 是每个节点只保留最近的
-        几条候选源（对齐 Breeze 的 num_offsets），hist 用来防环。
+        按层推进（BFS），先出现的链一定更短。参数与 Breeze 的
+        `ptrscan <addr> <depth> <maxoff> <max> <seconds> <maxnodes>` 一一对应。
         """
         res = []
         seen_res = set()
@@ -2827,7 +2833,7 @@ class PtrIndex(object):
                 return res
             if time.time() - t0 > budget:
                 return res
-            nxt, found = self.expand(frontier, rng, last, num, maxnode)
+            nxt, found = self.expand(frontier, rng, maxnode, num)
             for base, offs in found:
                 key = (base, offs)
                 if key in seen_res:            # dump 里有重复对，别出重复链
@@ -2878,7 +2884,7 @@ def parse_chain_full(text):
                 i += len(name)
                 break
         else:
-            raise ValueError("不是 main+ 或 heap+ 开头的链：" + text)
+            raise ValueError("不是 main+ 或 heap+ 开头的指针表达式：" + text)
         if i < len(s) and s[i] == "+":
             i += 1
         st = i
@@ -2899,7 +2905,7 @@ def parse_chain_text(text):
     """把 [[main+1D40E8]+4AD0]+867C8 解回 (base, (offs...))（只收 main 链）。"""
     region, base, offs = parse_chain_full(text)
     if region != "main":
-        raise ValueError("这是 heap 链，指针表里只放 main 链：" + text)
+        raise ValueError("这是 heap 的指针表达式，指针表里只放 main 的：" + text)
     return base, offs
 
 
@@ -2997,7 +3003,7 @@ def cheat_writes(lines, read, main=0, heap=0):
             at = (regs[r] if mode == 1 else base(m)) + a40
             data, err = read(at, width)
             if err or len(data or b"") < width:
-                raise ValueError("指针链在 0x%X 读不通" % at)
+                raise ValueError("指针在 0x%X 读不通" % at)
             regs[r] = int.from_bytes(data[:width], "little")
             i += 2
         elif t == 0x6:
@@ -3498,20 +3504,6 @@ class FreeRegs(object):
     def free(self):
         return sorted(self.overwritten + self.by_convention)
 
-    def comment(self, mark="//"):
-        names = lambda rs: " ".join("x%d" % r for r in rs)
-        out = []
-        if self.overwritten:
-            out.append("%s 空闲（游戏自己会先写后读）：%s" % (mark, names(self.overwritten)))
-        if self.by_convention:
-            out.append("%s 空闲（下次调用/返回前不会读，或函数开头）：%s"
-                       % (mark, names(self.by_convention)))
-        if not self.free:
-            out.append("%s 这里没有空闲寄存器：用到哪个就自己存" % mark)
-        out.append("%s 标志位（cmp/tst/adds 那些）：%s"
-                   % (mark, "可以改" if self.flags != FR_USED
-                      else "原指令前在用，别改"))
-        return out
 
 
 def _special_disasm(word):
@@ -4088,7 +4080,6 @@ class App(object):
         self._watch_pending = False
         self._last_auto_watch = 0.0
         self._page = None
-        self.scope_map = {}
         self._region_rows = []
         self._picked = None
         self._ptr_result = None
@@ -4285,7 +4276,6 @@ class App(object):
         self.hi.pack(side="left", padx=2)
         self.lo.bind("<KeyRelease>", self._typed)
         self.hi.bind("<KeyRelease>", self._typed)
-        self.range_lbl = None
         self.scope.bind("<<ComboboxSelected>>", lambda e: self.on_scope())
 
         row2 = ttk.Frame(right)
@@ -4680,7 +4670,7 @@ class App(object):
         return [(r.addr, r.end) for r in (self.regions or []) if r.perm & 4]
 
     def xwatch_detail(self, ev=None):
-        """右栏：指令 / 调用链 / 全部寄存器 / 栈（对齐 Breeze 的详情栏）。"""
+        """右栏：指令 / 调用栈 / 全部寄存器 / 栈（对齐 Breeze 的详情栏）。"""
         sel = self.x_tree.selection()
         self.x_detail.config(state="normal")
         self.x_detail.delete("1.0", "end")
@@ -4690,7 +4680,7 @@ class App(object):
             kind = str(vals[0])
             h = self._x_last.get((kind, self._addr_of(vals[1])))
         if not h:
-            self.x_detail.insert("end", "选中一行看调用链 / 寄存器 / 栈\n", "k")
+            self.x_detail.insert("end", "选中一行看调用栈 / 寄存器 / 栈\n", "k")
             self.x_detail.config(state="disabled")
             return
 
@@ -4711,7 +4701,7 @@ class App(object):
                                     h.get("before", "") or "-"))
         kv("命中次数", "%d 次" % self._x_count(kind, h["pc"]))
 
-        # 调用链：栈里扫代码指针（没有符号表，只能给地址）
+        # 调用栈：栈里扫代码指针（没有符号表，只能给地址）
         st = h.get("stack") or b""
         code = self._code_ranges()
         words, frames = [], []
@@ -5998,23 +5988,34 @@ class App(object):
         self.p_depth = ttk.Entry(row, width=4)
         self.p_depth.insert(0, str(conf.get("depth", PTR_DEPTH)))
         self.p_depth.pack(side="left")
-        Tip(self.p_depth, "最多往回跳几层（链里有几层指针）")
+        Tip(self.p_depth, "最多往回跳几层（一个指针里最多几跳）")
+
+        # 实机专用：每节点候选数（= PS-SE 的 Offset Num）。Breeze 没有这个参数，
+        # 模拟器用「每层节点上限」代替，所以下面会按后端隐藏/显示
+        self.num_box = ttk.Frame(row)
+        ttk.Label(self.num_box, text="候选(Offset Num)").pack(side="left", padx=(8, 2))
+        self.p_num = ttk.Entry(self.num_box, width=4)
+        self.p_num.insert(0, str(conf.get("num", PTR_NUM)))
+        self.p_num.pack(side="left")
+        Tip(self.p_num, "每个节点只保留最近的几条候选源（实机 = PS-SE 的 Offset Num）；"
+                        "模拟器上不需要：那边用「每层节点上限」控制")
 
         for txt, key, dflt, w, tip in (
-                ("候选(Offset Num)", "num", PTR_NUM, 4,
-                 "每个节点最多保留几条候选指针，= PS-SE 的 Offset Num（Breeze 的 num_offsets）"),
-                ("范围(Offset Range)", "range", PTR_RANGE, 7,
+                ("范围(Max Offset)", "range", PTR_RANGE, 7,
                  "每一跳允许的最大偏移，= PS-SE 的 Offset Range（Breeze 的 search_range）。"
-                 "链断在这里就加大；窄了找不到，宽了变慢"),
+                 "指针断在这里就加大；窄了找不到，宽了变慢"),
                 ("结果数量(Max Chains)", "chains", PTR_CHAINS, 5,
-                 "最多显示多少条链；到数量就停")):
-            ttk.Label(row, text=txt).pack(side="left", padx=(8, 2))
+                 "最多显示多少个指针；到数量就停")):
+            lbl = ttk.Label(row, text=txt)
+            lbl.pack(side="left", padx=(8, 2))
             e = ttk.Entry(row, width=w)
             v = conf.get(key, dflt)
             e.insert(0, "%X" % v if key in ("range", "last") else str(v))
             e.pack(side="left")
             setattr(self, "p_" + key, e)
             Tip(e, tip)
+            self._ptr_lbls = getattr(self, "_ptr_lbls", {})
+            self._ptr_lbls[key] = lbl
         self.p_all = tk.BooleanVar(value=bool(conf.get("all", True)))
         self.b_all = ttk.Checkbutton(row, text="全部", variable=self.p_all,
                                      command=self._ptr_all_toggle)
@@ -6033,11 +6034,11 @@ class App(object):
         ttk.Button(row2, text="清空", width=6, command=self.ptr_clear).pack(side="left")
         self.b_pverify = ttk.Button(row2, text="刷新落地", command=self.ptr_verify)
         self.b_pverify.pack(side="left", padx=(8, 0))
-        Tip(self.b_pverify, "用现在的内存把每条链再走一遍，刷新落地地址和值（搜索后会自动做）")
+        Tip(self.b_pverify, "用现在的内存把每个指针再走一遍，刷新落地地址和值（搜索后会自动做）")
         b_drop = ttk.Button(row2, text="删除无效", width=9,
                             command=self.ptr_drop_invalid)
         b_drop.pack(side="left", padx=(4, 0))
-        Tip(b_drop, "把走不通（落地地址为空 / 状态×）的链从结果里删掉；先点「刷新落地」再点它")
+        Tip(b_drop, "把走不通（落地地址为空 / 状态×）的指针从结果里删掉；先点「刷新落地」再点它")
         ttk.Button(row2, text="导出结果", width=8, command=self.ptr_export).pack(side="left", padx=(8, 0))
         Tip(row2.winfo_children()[-1], "把当前结果存成文本，可以自己改完再导入")
         ttk.Button(row2, text="导入结果", width=8, command=self.ptr_import).pack(side="left", padx=4)
@@ -6064,7 +6065,7 @@ class App(object):
         Tip(b_start, "逐层模式：从目标地址开始，自己按「下一层」一层层往回走")
         b_step = ttk.Button(adv, text="下一层", width=8, command=self.ptr_step)
         b_step.pack(side="left", padx=4)
-        Tip(b_step, "把当前这层展开一层，新链直接进结果表")
+        Tip(b_step, "把当前这层展开一层，新指针直接进结果表")
         b_ana = ttk.Button(adv, text="看候选", width=8, command=self.ptr_analyse)
         b_ana.pack(side="left")
         Tip(b_ana, "逐层模式下，看下一层要用哪些候选指针，可以删掉不对的")
@@ -6095,7 +6096,7 @@ class App(object):
         ttk.Checkbutton(frow, text="基址", variable=self.f_chk_prefix).pack(side="left", padx=(10, 2))
         self.f_prefix = ttk.Entry(frow, width=26)
         self.f_prefix.pack(side="left")
-        Tip(self.f_prefix, "只保留头部相同的链，例：main+041F8688 或 [main+041F8688]+4AD0")
+        Tip(self.f_prefix, "只保留开头相同的指针，例：main+041F8688 或 [main+041F8688]+4AD0")
         ttk.Button(frow, text="校验并过滤…", command=self.ptr_filter).pack(side="left", padx=(10, 0))
 
         self.ptr_info = ttk.Label(f, text="", anchor="w")     # 不占位，有提示时才插到表格上方
@@ -6121,14 +6122,14 @@ class App(object):
 
         bottom = ttk.Frame(f)
         bottom.pack(fill="x", pady=(4, 0))
-        self.ptr_count = ttk.Label(bottom, text="共 0 条链")
+        self.ptr_count = ttk.Label(bottom, text="共 0 个指针")
         self.ptr_count.pack(side="left")
         self.ptr_level_lbl = ttk.Label(bottom, text="")
         self.ptr_level_lbl.pack(side="left", padx=12)
 
         self.ptr_menu = tk.Menu(self.root, tearoff=0)
         self.ptr_menu.add_command(label="跳转到内存", command=self.ptr_jump)
-        self.ptr_menu.add_command(label="复制链表达式", command=self.ptr_copy_chain)
+        self.ptr_menu.add_command(label="复制指针表达式", command=self.ptr_copy_chain)
         self.ptr_menu.add_command(label="添加到监视列表", command=self.ptr_to_watch)
         self.ptr_menu.add_command(label="制作金手指…", command=self.ptr_to_cheat)
         self.ptr_menu.add_command(label="谁读写了这个地址",
@@ -6144,7 +6145,7 @@ class App(object):
         row.pack(fill="x")
         b_add = ttk.Button(row, text="新建金手指…", command=self.cheat_add)
         b_add.pack(side="left")
-        Tip(b_add, "弹窗里填：名称、地址（main+ / heap+ / 指针链）、字节、数值、寄存器")
+        Tip(b_add, "弹窗里填：名称、地址（main+ / heap+ / 指针表达式）、字节、数值、寄存器")
         ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Button(row, text="导出金手指…", command=self.cheat_export).pack(side="left")
         ttk.Button(row, text="导入金手指…", command=self.cheat_import).pack(side="left", padx=4)
@@ -6771,6 +6772,7 @@ class App(object):
             raise ValueError("范围至少 0x10")
         if p["num"] < 1:
             raise ValueError("候选至少 1")
+        p["emu"] = bool(getattr(self.n, "is_emu", False))   # 模拟器不用 OffsetNum
         p["all"] = bool(self.p_all.get())
         if p["all"]:
             p["chains"] = 0          # 0 = 不限
@@ -6901,16 +6903,27 @@ class App(object):
         self.prog.stop()
         self.prog.config(mode="indeterminate")
         self.prog.start(12)
-        self.ptr_info_set("正在抓取指针对…（游戏暂停几秒，不写任何文件）")
-        self.status.config(text="正在抓取指针对…")
+        self.ptr_info_set("正在抓取指针…")
+        self.status.config(text="正在抓取指针…")
         t0 = time.time()
 
+        def tick():
+            if not self.ptr_busy:
+                return
+            self.ptr_info_set("正在抓取指针… %.0f 秒" % (time.time() - t0))
+            self.root.after(500, tick)
+
+        self.root.after(500, tick)
+
         def job():
+            # 抓指针对不需要停游戏：FastNx 是 ReadProcessMemory 直读，游戏照跑；
+            # 只有走 GDB 包读的后端（实机 / GDB 兜底）才需要先暂停。
+            pause = bool(getattr(self.n, "pause_for_dump", True))
             was = self.n.running
-            if was:
+            if was and pause:
                 self.n.pause()
             src, dst = array("Q"), array("Q")
-            mark = {"n": 0, "last": 0}
+            mark = {"n": 0, "t": 0.0}
 
             def on_block(block, phase):
                 k = len(block) - (len(block) % 16)
@@ -6920,8 +6933,9 @@ class App(object):
                     src.extend(vals[0::2])
                     dst.extend(vals[1::2])
                 mark["n"] += k
-                if mark["n"] - mark["last"] >= (1 << 20):
-                    mark["last"] = mark["n"]
+                now = time.time()
+                if now - mark["t"] >= 0.2:      # 限流：不然上千次标签重绘就把时间吃光了
+                    mark["t"] = now
                     self.q.put(("status", "抓取 %s：%.1f MB，%d 对"
                                 % ("main" if phase == 0 else "heap",
                                    mark["n"] / 1048576.0, len(dst))))
@@ -6930,7 +6944,7 @@ class App(object):
                 main_s, main_e, heap_s, heap_e, total, rc = self.n.dump_ptr(
                     on_block, stop=lambda: self.ptr_stop)
             finally:
-                if was:
+                if was and pause:
                     try:
                         self.n.resume()
                     except NxError:
@@ -6998,7 +7012,7 @@ class App(object):
             return
         head = "# scan %s target=%X depth=%d range=%X last=%X num=%d main=%X count=%d\n" % (
             time.strftime("%Y-%m-%d %H:%M:%S"), p["target"], p["depth"], rng, last,
-            p["num"], main, len(chains))
+            0, main, len(chains))
         try:
             with open(self._ptr_file(), "a", encoding="utf-8") as fp:
                 fp.write(head)
@@ -7109,7 +7123,7 @@ class App(object):
         for c, txt, w in (("time", "时间", 150), ("target", "目标地址", 110),
                           ("depth", "层数", 55), ("num", "候选", 55),
                           ("range", "范围", 75), ("last", "末跳", 65),
-                          ("count", "链数", 55)):
+                          ("count", "指针数", 55)):
             tree.heading(c, text=txt)
             tree.column(c, width=w, anchor="center")
         sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
@@ -7153,23 +7167,22 @@ class App(object):
             self.ptr_keep = set()
             for wdg, v, hexmode in ((self.p_target, s["target"], True),
                                     (self.p_depth, s["depth"], False),
-                                    (self.p_range, s["range"], True),
-                                    (self.p_num, s["num"], False)):
+                                    (self.p_range, s["range"], True)):
                 wdg.delete(0, "end")
                 wdg.insert(0, "%X" % v if hexmode else str(v))
             self.ptr_render()
             if len(picks) > 1:
-                self.ptr_level_lbl.config(text="载入：%d 条历史 → %d 条链%s"
+                self.ptr_level_lbl.config(text="载入：%d 条历史 → %d 个指针%s"
                                                % (len(picks), len(chains),
                                                   "（去重 %d）" % (total - len(chains))
                                                   if total > len(chains) else ""))
-                self.status.config(text="已载入 %d 条历史：合并 %d 条 → %d 条链%s"
+                self.status.config(text="已载入 %d 条历史：合并 %d 条 → %d 个指针%s"
                                         % (len(picks), total, len(chains),
                                            "（去掉 %d 条重复）" % (total - len(chains))
                                            if total > len(chains) else ""))
             else:
                 self.ptr_level_lbl.config(text="载入：%s" % s["stamp"])
-                self.status.config(text="已载入 %s 的 %d 条链" % (s["stamp"], len(chains)))
+                self.status.config(text="已载入 %s 的 %d 个指针" % (s["stamp"], len(chains)))
             win.destroy()
             if self.n and self.ptr_chains:
                 self.ptr_verify()
@@ -7255,7 +7268,7 @@ class App(object):
                                        "删除选中的 %d 条搜索历史？\n\n%s\n\n"
                                        "（会同时从 %s 里删掉）"
                                        % (len(picks),
-                                          "\n".join("%s   目标 %X   链 %d 条"
+                                          "\n".join("%s   目标 %X   指针 %d 个"
                                                     % (s["stamp"], s["target"], len(s["chains"]))
                                                     for s in picks[:8]) +
                                           ("\n…" if len(picks) > 8 else ""),
@@ -7370,7 +7383,7 @@ class App(object):
 
     def ptr_search(self):
         if self.ptr_busy:
-            self.status.config(text="正在抓取指针对，稍等一下再搜…")
+            self.status.config(text="正在抓取指针，稍等一下再搜…")
             return
         if not self.ptr_ix:
             if not self.n:
@@ -7421,9 +7434,10 @@ class App(object):
                 part = left if i == len(ladder) - 1 else min(left * 0.5, max(8.0, left / 3.0))
                 last = ptr_last_for(r)
                 self.q.put(("status", "范围 0x%X：搜索中…（还剩 %.0f 秒）" % (r, left)))
-                ch = ix.chains(p["target"], p["depth"], r, last, p["num"],
-                               PTR_MAXNODE, part, p["chains"] or PTR_CHAIN_MAX,
-                               stop=lambda: self.ptr_stop)
+                ch = ix.chains(p["target"], p["depth"], r, PTR_MAXNODE,
+                               part, p["chains"] or PTR_CHAIN_MAX,
+                               stop=lambda: self.ptr_stop,
+                               num=None if p["emu"] else p["num"])
                 tried.append((r, last, len(ch)))
                 if ch:
                     return ch, time.time() - t0, r, last, tried
@@ -7441,21 +7455,21 @@ class App(object):
                 else:
                     detail = ("你填的 0x%X 没找到，自动放大到 0x%X（末段 0x%X）"
                               % (asked, rng, last))
-                self.ptr_level_lbl.config(text="整段搜索：%d 条链（%s）" % (len(ch), detail))
-                self.status.config(text="搜索完成：%d 条链，%.1f 秒（%s）"
+                self.ptr_level_lbl.config(text="整段搜索：%d 个指针（%s）" % (len(ch), detail))
+                self.status.config(text="搜索完成：%d 个指针，%.1f 秒（%s）"
                                         % (len(ch), sec, detail))
                 if self.n:
                     self.ptr_verify()
             else:
-                self.ptr_level_lbl.config(text="整段搜索：0 条链")
+                self.ptr_level_lbl.config(text="整段搜索：0 个指针")
                 if p.get("ladder", True):
-                    txt = ("0 条链（你填的 0x%X 到 0x%X 都试过了）。可以再加大范围/候选数，"
+                    txt = ("0 个指针（你填的 0x%X 到 0x%X 都试过了）。可以再加大范围/候选数，"
                            "或用「开始+逐层」看候选" % (ladder[0], ladder[-1]))
                 else:
-                    txt = ("0 条链（只搜了你填的范围 0x%X）。可以加大范围/候选数重试" % asked)
+                    txt = ("0 个指针（只搜了你填的范围 0x%X）。可以加大范围/候选数重试" % asked)
                 self.status.config(text=txt)
 
-        self.run(job, done, "搜索指针链…",
+        self.run(job, done, "搜索指针…",
                  on_error=lambda m: messagebox.showerror("指针搜索", m))
 
     # ---- 逐层（Breeze 的 Start / next depth / Analyse / Delete offset）
@@ -7467,7 +7481,7 @@ class App(object):
             messagebox.showinfo("寻找指针", "还没有索引。\n连上 Switch 点「搜索」会自动抓。")
             return False
         if self.ptr_busy:
-            self.status.config(text="正在抓取指针对，稍等一下…")
+            self.status.config(text="正在抓取指针，稍等一下…")
             return False
         self.ptr_dump(then=then)
         return False
@@ -7513,8 +7527,8 @@ class App(object):
 
         def job():
             t0 = time.time()
-            nxt, found = ix.expand(frontier, p["range"], ptr_last_for(p["range"]),
-                                   p["num"], PTR_MAXNODE, blocked)
+            nxt, found = ix.expand(frontier, p["range"], PTR_MAXNODE,
+                                   None if p["emu"] else p["num"], blocked)
             new = []
             for key in found:
                 if key in self.ptr_seen:
@@ -7533,7 +7547,7 @@ class App(object):
             self.ptr_level = level + 1
             self.ptr_chains.extend(new)
             self.ptr_render()
-            self.ptr_level_lbl.config(text="第 %d 层：%d 个节点，新增 %d 条链（共 %d）"
+            self.ptr_level_lbl.config(text="第 %d 层：%d 个节点，新增 %d 个指针（共 %d）"
                                            % (self.ptr_level, len(nxt), len(new),
                                               len(self.ptr_chains)))
             if cut:
@@ -7564,8 +7578,8 @@ class App(object):
         def job():
             rows = []
             for q, offs, hist in frontier:
-                rows.extend(ix.candidates(q, p["range"], ptr_last_for(p["range"]),
-                                          p["num"], cap=400))
+                rows.extend(ix.candidates(q, p["range"],
+                                          None if p["emu"] else p["num"], cap=400))
                 if len(rows) >= 4000:
                     break
             return rows
@@ -7581,8 +7595,8 @@ class App(object):
         win.focus_force()
         bar = ttk.Frame(win, padding=6)
         bar.pack(fill="x")
-        ttk.Label(bar, text="这里删的是「下一层」还没用上的候选指针；不会删掉下面结果表里已经出来的链。"
-                           "（结果的链请在结果表右键「删除该行」）").pack(side="left")
+        ttk.Label(bar, text="这里删的是「下一层」还没用上的候选指针；不会删掉下面结果表里已经出来的指针。"
+                           "（结果里的指针请在结果表右键「删除该行」）").pack(side="left")
         ttk.Button(bar, text="删除选中", width=9,
                    command=lambda: del_sel()).pack(side="right")
         wrap = ttk.Frame(win, padding=(6, 0, 6, 6))
@@ -7607,7 +7621,7 @@ class App(object):
             tree.insert("", "end", iid=iid, tags=("odd",) if i % 2 else (),
                         values=(addr_plain(q), "%X" % off, addr_plain(s),
                                 "main" if is_main else "heap",
-                                "成链" if (is_main and kept) else
+                                "命中" if (is_main and kept) else
                                 ("保留" if kept else "超出候选数")))
 
         def del_sel():
@@ -7838,10 +7852,14 @@ class App(object):
         if not (self.n and self.ptr_chains):
             return
         chains = list(self.ptr_chains)
-        main0 = self.ptr_ix.main[0] if self.ptr_ix else self.ptr_main
+        # 一定要用「当前」main：游戏重启后基址会变，旧基址走链必然全断
+        main0 = (getattr(self.n, "main_addr", 0)
+                 or (self.ptr_ix.main[0] if self.ptr_ix else 0)
+                 or self.ptr_main)
         if not main0:
             self.status.config(text="没有 main 基址，先连接或搜索一次")
             return
+        self.ptr_main = main0          # 同步，导出/跳转也用新的
         self.ptr_stop = False
         size = TYPES.get(self.p_type.get(), 4)
 
@@ -7864,14 +7882,14 @@ class App(object):
             self.ptr_land = out
             self.ptr_render()
             ok = sum(1 for v in out.values() if v)
-            self.ptr_count.config(text="共 %d 条链，%d 条已落地（%s）"
+            self.ptr_count.config(text="共 %d 个指针，%d 个已落地（%s）"
                                        % (len(self.ptr_chains), ok,
                                           time.strftime("%H:%M:%S")))
             if ok == len(out) and out:
-                self.status.config(text="✓ 刷新落地完成：%d 条链全部走通（%.1f 秒）"
+                self.status.config(text="✓ 刷新落地完成：%d 个指针全部走通（%.1f 秒）"
                                         % (len(out), sec))
             else:
-                self.status.config(text="✓ 刷新落地完成：%d / %d 条链能走通（%.1f 秒），"
+                self.status.config(text="✓ 刷新落地完成：%d / %d 个指针能走通（%.1f 秒），"
                                         "剩下的可用「删除无效」清掉"
                                         % (ok, len(out), sec))
 
@@ -7896,13 +7914,13 @@ class App(object):
             else:
                 drop += 1
         if not drop:
-            messagebox.showinfo("寻找指针", "没有走不通的链，不用删")
+            messagebox.showinfo("寻找指针", "没有走不通的指针，不用删")
             return
         self.ptr_chains = keep
         self.ptr_land = land
         self.ptr_keep = set()
         self.ptr_render()
-        self.status.config(text="已删除 %d 条走不通的链，剩 %d 条" % (drop, len(keep)))
+        self.status.config(text="已删除 %d 个走不通的指针，剩 %d 个" % (drop, len(keep)))
 
     def ptr_save_history(self):
         """把当前结果和参数手动存进 ptr/<TID>.txt。"""
@@ -7917,7 +7935,7 @@ class App(object):
         main = (self.ptr_ix.main[0] if self.ptr_ix else 0) or self.ptr_main
         rng = p["range"]
         self.ptr_save_scan(self.ptr_chains, p, rng, ptr_last_for(rng), main)
-        self.status.config(text="已保存 %d 条链 → %s"
+        self.status.config(text="已保存 %d 个指针 → %s"
                                 % (len(self.ptr_chains), os.path.basename(self._ptr_file())))
 
     def ptr_render(self):
@@ -7943,7 +7961,7 @@ class App(object):
             if tree.exists(iid):
                 tree.selection_add(iid)
         n = len(self.ptr_chains)
-        self.ptr_count.config(text="共 %d 条链%s"
+        self.ptr_count.config(text="共 %d 个指针%s"
                                    % (n, "" if n <= PTR_SHOW
                                       else "（表里只画前 %d 条，导出是全部）" % PTR_SHOW))
 
@@ -7974,7 +7992,7 @@ class App(object):
         if land and land[0]:
             self.who_watched(land[0])
         else:
-            self.status.config(text="这条链还没算出落地地址，先点「刷新落地」")
+            self.status.config(text="这个指针还没算出落地地址，先点「刷新落地」")
 
     def _ptr_pick(self):
         sel = self.ptr_tree.selection()
@@ -7991,7 +8009,7 @@ class App(object):
             return
         land = self.ptr_land.get(i)
         if not land or not land[0]:
-            self.status.config(text="这条链还没验证过，先在「高级 → 刷新落地」里刷一下")
+            self.status.config(text="这个指针还没验证过，先在「高级 → 刷新落地」里刷一下")
             return
         self.nb.select(self.t_mem)
         self.goto_addr(land[0])
@@ -8643,7 +8661,6 @@ class App(object):
         vsb = ttk.Scrollbar(hwrap, orient="vertical", command=self.hexbox.yview)
         self.hexbox.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
-        self.mem_sb = vsb
         vsb.bind("<ButtonRelease-1>", lambda e: self._sb_release())
 
         col = ttk.Frame(holder)
@@ -9116,7 +9133,6 @@ class App(object):
         try:                         # 上次异常退出可能把观察点 / 断点留在模拟器里
             self.n.stale_watch = self.conf.get("watch_last")
             self.n.stale_breaks = self.conf.get("breaks")
-            self.n.stale_break_orig = self.conf.get("break_orig")
         except AttributeError:
             pass
         self.info.config(text="%s已连接，等待游戏加载…" % (kind and "[%s] " % kind))
@@ -9125,6 +9141,23 @@ class App(object):
                                         note=lambda s: self.q.put(("status", s))),
                  self._attached, "等待游戏加载（最长 180 秒）…",
                  on_error=self._attach_fail)
+
+    def _ptr_num_toggle(self, emu):
+        """实机才显示 Offset Num 输入框（模拟器隐藏）。"""
+        box = getattr(self, "num_box", None)
+        if box is None:
+            return
+        try:
+            if emu:
+                box.pack_forget()
+            else:
+                before = getattr(self, "_ptr_lbls", {}).get("range")
+                if before is not None:
+                    box.pack(side="left", before=before)
+                else:
+                    box.pack(side="left", padx=(8, 0))
+        except tk.TclError:
+            pass
 
     def _memmap_btn_state(self):
         """刷新按钮：只有「连着模拟器」时可点。实机映射每次现查，刷它没意义。"""
@@ -9153,11 +9186,13 @@ class App(object):
             pass
 
     def _emu_scope(self, emu):
-        """模拟器上固定「全部可读写」（Breeze Studio 就没有选范围这一步）。
+        """模拟器上范围固定「全部可读写」；同时控制「候选(Offset Num)」的显隐。
 
-        实机的范围 / 起止框行为完全不变。
+        Offset Num 是 PointerSearcher-SE 的参数（实机用）；Breeze 的 ptrscan
+        没有它，模拟器上改用「每层节点上限」，所以隐藏。
         """
         self._emu = bool(emu)
+        self._ptr_num_toggle(emu)
         if emu:
             # 模拟器也允许挑范围（Breeze 默认扫「全部可写区」，对应这里的全部可读写）
             if self.scope.get() not in SCOPES:
