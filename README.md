@@ -74,6 +74,7 @@
 
 ## Code
 寄存器查看；<br>
+支持AOB相关功能；<br>
 可直接做ASM钩子金手指；<br>
 py运行需安装库 ``pip install capstone keystone-engine``
 
