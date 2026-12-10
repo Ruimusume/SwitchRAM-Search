@@ -64,7 +64,7 @@ def disasm_one(raw, addr=0):
     return raw[:4].hex().upper()
 
 APP_NAME = "Switch RAM Search (Noexes / Emu)"
-APP_VER = "1.2.1"
+APP_VER = "1.2.2"
 CHEAT_HOLD_MS = 300     # 勾选后每隔这么久重写一次（锁值）
 try:
     sys.setswitchinterval(0.001)   # GIL 每 1 ms 轮转一次，搜索时界面才不卡死
@@ -101,7 +101,7 @@ def resource_path(rel):
 
 DEFAULT_IP = "192.168.0.0"
 PTRDIR = os.path.join(HERE, "ptr")      # 搜索历史：每个游戏一份，自动追加
-READ_CHUNK = 0x1000000     # 实机一次要 16 MB（服务端本来是 8 KB 流式回，实测 16 MB 最快）
+READ_CHUNK = 0x2000000     # 实机一次要 32 MB（服务端 8 KB 流式回；实测 32 MB 已接近上限）
 # 指针扫描默认参数（对齐 Breeze：search_range / last_range / num_offsets / depth）
 # 对齐 Breeze 的 ptrscan：depth / maxoff / maxnodes（默认 4 / 0x800 / 40000）
 # 它没有「每节点候选数」，也没有「末跳单独限制」——hexmaxoff 对每一跳都一样
@@ -146,6 +146,33 @@ def hex_head(base=0, big=False):
     else:
         cols = " ".join("%02X" % ((low + i) & 0xF) for i in range(16))
     return "ADDR".ljust(ADDR_W) + "  " + cols + "   ASCII"
+
+
+# build-id note 的固定头（namesz=4、descsz=0x14、type=3、name="GNU\\0"）
+BID_PAT = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+
+
+def attach_scroll(wrap, widget):
+    """控件靠左撑满、右侧挂一条竖直滚动条（各页表格共用的样板）。"""
+    sb = ttk.Scrollbar(wrap, orient="vertical", command=widget.yview)
+    widget.configure(yscrollcommand=sb.set)
+    widget.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+    return sb
+
+
+def _span_groups(addrs, size, window):
+    """把一批地址按「同一窗口内」分组，返回 [(起点, [地址…]), …]。"""
+    pending = sorted(set(addrs))
+    groups, i = [], 0
+    while i < len(pending):
+        lo = pending[i]
+        j = i + 1
+        while j < len(pending) and pending[j] + size - lo <= window:
+            j += 1
+        groups.append((lo, pending[i:j]))
+        i = j
+    return groups
 
 
 class Tip(object):
@@ -683,7 +710,7 @@ class Nx(object):
         note 的固定头：namesz=4、descsz=0x14、type=3、name='GNU\\0'，
         紧跟 20 字节就是 build id —— 和 Atmosphere 拿来拼 cheats/<bid>.txt 的是同一个值。
         """
-        pat = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+        pat = BID_PAT
         keep = len(pat) + 20 - 1
         addr, tail = start, b""
         while addr < end:
@@ -712,33 +739,64 @@ class Nx(object):
             addr += n
         return ""
 
-    def read_spans(self, addrs, size, window=0x10000, progress=None):
+    def read_spans(self, addrs, size, window=None, progress=None):
         """批量读一批地址（再次筛选用）。
 
-        window 是一次 READ 最多盖多宽。实机每个 READ 要一次网络往返（~44 ms），
-        跟读多少字节关系不大：4 KB 窗口实测 62 个/秒，64 KB 窗口 914 个/秒。
+        实机每 READ 一次要一个网络往返（~44 ms），跟读多少字节关系不大，
+        所以策略是「尽量少的来回」：
+        窗口怎么取（实测，256 MB 范围、3000 个散开的候选）：
+            64 KB  窗口 → 75 秒（4096 次往返，全耗在固定开销上）
+            256 KB 窗口 → 23 秒
+            1 MB   窗口 → 12 秒
+            2 MB   窗口 → 9.2 秒（≈ 整段直读的速度）
+        结论：每次 READ 有约 4.5 ms 固定开销，加上「读的字节 / 11 MB」，
+        所以窗口越大越快，直到窗口本身大到白读太多。取 2~8 MB。
         """
         out = {}
         pending = sorted(set(addrs))
+        if not pending:
+            return out
+        if window is None:
+            span = pending[-1] + size - pending[0]
+            gap = span / max(1, len(pending))          # 平均间距
+            # 密：整段一次读（最多 4 MB）；散：按间距放大，1 ~ 8 MB
+            window = min(max(span, 0x4000), 4 << 20) if gap <= 0x10000 \
+                else min(max(int(gap) * 16, 2 << 20), 8 << 20)
+
+        # 先按窗口分组
+        groups = []
         i = 0
         while i < len(pending):
             lo = pending[i]
             j = i + 1
             while j < len(pending) and pending[j] + size - lo <= window:
                 j += 1
-            span = pending[j - 1] + size - lo
-            data, err = self.read(lo, span)
+            groups.append((lo, pending[i:j]))
+            i = j
+
+        done = [0]
+
+        def take(lo, items):
+            """读 [lo, 最后一地址+size)；失败就二分，不会整组退成逐条。"""
+            hi = items[-1] + size
+            data, err = self.read(lo, hi - lo)
             if not err:
-                for a in pending[i:j]:
+                for a in items:
                     off = a - lo
                     out[a] = data[off:off + size] if off + size <= len(data) else None
+            elif len(items) == 1:
+                d, e = self.read(items[0], size)
+                out[items[0]] = None if e or len(d) < size else d
             else:
-                for a in pending[i:j]:
-                    d, e = self.read(a, size)
-                    out[a] = None if e or len(d) < size else d
-            i = j
+                mid = len(items) // 2
+                take(lo, items[:mid])
+                take(items[mid], items[mid:])
+
+        for lo, items in groups:
+            take(lo, items)
+            done[0] += len(items)
             if progress:
-                progress(i, len(pending))
+                progress(done[0], len(pending))
         return out
 
     @_atomic
@@ -1032,24 +1090,20 @@ class GdbNx(object):
 
     def read_spans(self, addrs, size, window=0x1000, progress=None):
         out = {}
-        pending = sorted(set(addrs))
-        i = 0
-        while i < len(pending):
-            lo = pending[i]
-            j = i + 1
-            while j < len(pending) and pending[j] + size - lo <= window:
-                j += 1
-            span = pending[j - 1] + size - lo
+        groups = _span_groups(addrs, size, window)
+        for n, (lo, items) in enumerate(groups, 1):
+            span = items[-1] + size - lo
             data, err = self.read(lo, span)
             if not err:
-                for a in pending[i:j]:
+                for a in items:
                     off = a - lo
                     out[a] = data[off:off + size] if off + size <= len(data) else None
             else:
-                for a in pending[i:j]:
-                    d, e = self.read(a, size)
-                    out[a] = None if e or len(d) < size else d
-            i = j
+                for a in items:
+                    d, e2 = self.read(a, size)
+                    out[a] = None if e2 or len(d) < size else d
+            if progress:
+                progress(n, len(groups))
         return out
 
     # ---------- 写 ----------
@@ -1262,7 +1316,7 @@ class GdbNx(object):
 
     def build_id(self, start, end, chunk=0x20000, stop=None):
         """在给定范围里找 GNU build-id note（前 8 字节即可当文件名）"""
-        pat = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+        pat = BID_PAT
         keep = len(pat) + 20 - 1
         addr, tail = start, b""
         while addr < end:
@@ -2188,26 +2242,19 @@ class FastNx(GdbNx):
 
     def read_spans(self, addrs, size, window=0x1000, progress=None):
         out = {}
-        pending = sorted(set(addrs))
-        i = 0
-        while i < len(pending):
-            lo = pending[i]
-            j = i + 1
-            while j < len(pending) and pending[j] + size - lo <= window:
-                j += 1
-            span = pending[j - 1] + size - lo
+        groups = _span_groups(addrs, size, window)
+        for n, (lo, items) in enumerate(groups, 1):
+            span = items[-1] + size - lo
             data = self._rpm(lo, span)
             if data is None:
-                for a in pending[i:j]:
-                    d = self._rpm(a, size)
-                    out[a] = d
+                for a in items:
+                    out[a] = self._rpm(a, size)
             else:
-                for a in pending[i:j]:
+                for a in items:
                     off = a - lo
                     out[a] = data[off:off + size] if off + size <= len(data) else None
-            i = j
             if progress:
-                progress(i, len(pending))
+                progress(n, len(groups))
         return out
 
     def prepare(self, resume=True, note=None):
@@ -4259,10 +4306,7 @@ class App(object):
             self.meminfo.heading(c, text=txt)
             # 前三列宽固定，多出来的宽度全部给「权限」，右侧不再留空
             self.meminfo.column(c, width=w, anchor="center", stretch=(c == "perm"))
-        msb = ttk.Scrollbar(lwrap, orient="vertical", command=self.meminfo.yview)
-        self.meminfo.configure(yscrollcommand=msb.set)
-        self.meminfo.pack(side="left", fill="both", expand=True)
-        msb.pack(side="right", fill="y")
+        msb = attach_scroll(lwrap, self.meminfo)
 
         def _align_head():
             """标题行的右边缘和列表框（不含滚动条）对齐。"""
@@ -4398,10 +4442,7 @@ class App(object):
                           ("val", "当前值", 105), ("bytes", "字节", 120)):
             self.tree.heading(c, text=txt)
             self.tree.column(c, width=w, anchor="center")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, self.tree)
         self.tree.bind("<Double-1>", lambda e: self.edit_value())
         self.hit_menu = tk.Menu(self.root, tearoff=0)
         self.hit_menu.add_command(label="修改数值…", command=self.edit_value)
@@ -4462,10 +4503,7 @@ class App(object):
             self.watch_tree.heading(c, text=txt)
             self.watch_tree.column(c, width=w, anchor="center", stretch=(c == "expr"))
         self.watch_tree.tag_configure("odd", background="#FFF0F3")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.watch_tree.yview)
-        self.watch_tree.configure(yscrollcommand=sb.set)
-        self.watch_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, self.watch_tree)
 
         self.watch_menu = tk.Menu(self.root, tearoff=0)
         self.watch_menu.add_command(label="跳转到内存查看", command=self.watch_jump)
@@ -4547,10 +4585,7 @@ class App(object):
         for c, h, w in zip(cols, heads, widths):
             self.x_tree.heading(c, text=h)
             self.x_tree.column(c, width=w, anchor="w")
-        sb = ttk.Scrollbar(left, orient="vertical", command=self.x_tree.yview)
-        self.x_tree.configure(yscrollcommand=sb.set)
-        self.x_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(left, self.x_tree)
         body.add(left, weight=3)
 
         self.x_detail = tk.Text(body, width=52, font=MONO, wrap="word",
@@ -5011,10 +5046,7 @@ class App(object):
             self.c_tree.heading(c, text=txt)
             self.c_tree.column(c, width=w, anchor="w",
                                stretch=(c == "ops"))
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.c_tree.yview)
-        self.c_tree.configure(yscrollcommand=sb.set)
-        self.c_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, self.c_tree)
         body.add(wrap, weight=3)
 
         # 右栏：寄存器 / 内存（Breeze Code 页的右侧那块）
@@ -5678,10 +5710,7 @@ class App(object):
         tree.column("addr", width=150, anchor="w")
         tree.heading("insn", text="指令")
         tree.column("insn", width=440, anchor="w")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, tree)
 
         def run():
             try:
@@ -5840,10 +5869,7 @@ class App(object):
         for c, txt, w in (("addr", "指令地址", 200), ("kind", "类型", 80)):
             tree.heading(c, text=txt)
             tree.column(c, width=w, anchor="w")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, tree)
         for a, kind in rows:
             tree.insert("", "end", values=(self._m(a), kind))
         tree.bind("<Double-1>", lambda e: (
@@ -6136,10 +6162,7 @@ class App(object):
                                  stretch=(c == "chain"))
         self.ptr_tree.tag_configure("odd", background="#FFF0F3")
         self.ptr_tree.tag_configure("keep", background="#e6f4ea")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.ptr_tree.yview)
-        self.ptr_tree.configure(yscrollcommand=sb.set)
-        self.ptr_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, self.ptr_tree)
         self.ptr_tree.bind("<Double-1>", lambda e: self.ptr_jump())
         self.ptr_tree.bind("<Button-3>", self.ptr_popup)
 
@@ -6204,10 +6227,7 @@ class App(object):
         self.cheat_tree.heading("n", text="行")
         self.cheat_tree.column("n", width=38, minwidth=38, anchor="center", stretch=False)
         self.cheat_tree.tag_configure("odd", background="#FFF0F3")
-        sb = ttk.Scrollbar(left, orient="vertical", command=self.cheat_tree.yview)
-        self.cheat_tree.configure(yscrollcommand=sb.set)
-        self.cheat_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(left, self.cheat_tree)
         self.cheat_tree.bind("<<TreeviewSelect>>", lambda e: self.cheat_load())
         self.cheat_tree.bind("<Button-1>", self.cheat_click, add="+")
 
@@ -6222,10 +6242,7 @@ class App(object):
         wrap.pack(fill="both", expand=True, pady=(4, 0))
         self.cheat_text = tk.Text(wrap, wrap="none", font=("Microsoft YaHei UI", 9),
                                   undo=True, borderwidth=1, relief="solid")
-        tsb = ttk.Scrollbar(wrap, orient="vertical", command=self.cheat_text.yview)
-        self.cheat_text.configure(yscrollcommand=tsb.set)
-        self.cheat_text.pack(side="left", fill="both", expand=True)
-        tsb.pack(side="right", fill="y")
+        attach_scroll(wrap, self.cheat_text)
 
         self.cheat_menu = tk.Menu(self.root, tearoff=0)
         self.cheat_menu.add_command(label="复制代码", command=self.cheat_copy)
@@ -6855,6 +6872,14 @@ class App(object):
         p["ladder"] = bool(self.p_ladder.get())
         return p
 
+    def _ptr_params_ok(self):
+        """取指针参数；填错就弹框并返回 None（5 处调用共用）。"""
+        try:
+            return self.ptr_params()
+        except ValueError as e:
+            messagebox.showerror("参数", str(e))
+            return None
+
     def ptr_save_params(self):
         self.conf["ptr"] = {"depth": int(self.p_depth.get() or PTR_DEPTH),
                             "range": int(self.p_range.get() or "%X" % PTR_RANGE, 16),
@@ -7202,10 +7227,7 @@ class App(object):
                           ("count", "指针数", 55)):
             tree.heading(c, text=txt)
             tree.column(c, width=w, anchor="center")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, tree)
         order = list(reversed(scans))
         for i, s in enumerate(order):
             tree.insert("", "end", iid=str(i),
@@ -7467,10 +7489,8 @@ class App(object):
                 return
             self.ptr_dump(then=self.ptr_search)     # 自动抓，抓完直接接着搜
             return
-        try:
-            p = self.ptr_params()
-        except ValueError as e:
-            messagebox.showerror("参数", str(e))
+        p = self._ptr_params_ok()
+        if p is None:
             return
         self.ptr_save_params()
         ix = self.ptr_ix
@@ -7565,10 +7585,8 @@ class App(object):
     def ptr_start(self):
         if not self._ptr_need_index(self.ptr_start):
             return
-        try:
-            p = self.ptr_params()
-        except ValueError as e:
-            messagebox.showerror("参数", str(e))
+        p = self._ptr_params_ok()
+        if p is None:
             return
         self.ptr_save_params()
         self.ptr_frontier = [(p["target"], (), (p["target"],))]
@@ -7591,10 +7609,8 @@ class App(object):
         if not self.ptr_frontier:
             self.status.config(text="没有可展开的节点了（已经到顶）")
             return
-        try:
-            p = self.ptr_params()
-        except ValueError as e:
-            messagebox.showerror("参数", str(e))
+        p = self._ptr_params_ok()
+        if p is None:
             return
         ix = self.ptr_ix
         frontier = list(self.ptr_frontier)
@@ -7643,10 +7659,8 @@ class App(object):
         if not (self.ptr_ix and self.ptr_frontier):
             messagebox.showinfo("指针", "先按「开始」或「下一层」，有当前层才能分析候选")
             return
-        try:
-            p = self.ptr_params()
-        except ValueError as e:
-            messagebox.showerror("参数", str(e))
+        p = self._ptr_params_ok()
+        if p is None:
             return
         ix = self.ptr_ix
         frontier = list(self.ptr_frontier)[:200]
@@ -7686,10 +7700,7 @@ class App(object):
             tree.heading(c, text=txt)
             tree.column(c, width=w, anchor="center")
         tree.tag_configure("odd", background="#FFF0F3")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, tree)
         keys = {}
         for i, (q, off, s, is_main, kept) in enumerate(rows):
             iid = str(i)
@@ -7811,10 +7822,7 @@ class App(object):
                         stretch=(c == "chain"))
         tree.tag_configure("ok", background="#e6f4ea")
         tree.tag_configure("bad", background="#fdecea")
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        attach_scroll(wrap, tree)
         size = TYPES.get(self.f_type.get(), 4)
         isf = self.f_type.get() in FLOAT_TYPES
 
@@ -8003,10 +8011,8 @@ class App(object):
         if not self.ptr_chains:
             messagebox.showinfo("寻找指针", "还没有结果可保存")
             return
-        try:
-            p = self.ptr_params()
-        except ValueError as e:
-            messagebox.showerror("参数", str(e))
+        p = self._ptr_params_ok()
+        if p is None:
             return
         main = (self.ptr_ix.main[0] if self.ptr_ix else 0) or self.ptr_main
         rng = p["range"]
@@ -8688,10 +8694,7 @@ class App(object):
         sw.pack(fill="both", expand=True, pady=(2, 0))
         self.selinfo = tk.Text(sw, height=8, width=30, font=("Microsoft YaHei UI", 9), wrap="word",
                                borderwidth=1, relief="solid", background="#fbfbfc")
-        ssb = ttk.Scrollbar(sw, orient="vertical", command=self.selinfo.yview)
-        self.selinfo.configure(yscrollcommand=ssb.set)
-        self.selinfo.pack(side="left", fill="both", expand=True)
-        ssb.pack(side="right", fill="y")
+        attach_scroll(sw, self.selinfo)
         self._clear_sel_box()
 
         # ---- 右：内存显示
@@ -10193,10 +10196,10 @@ class App(object):
             keep = []
             read = {}
             n_old = len(old)
-            for i0 in range(0, n_old, 256):
+            for i0 in range(0, n_old, 8192):
                 if self.stop:
                     break
-                part = old[i0:i0 + 256]
+                part = old[i0:i0 + 8192]
 
                 def part_prog(d, t, i0=i0):
                     sec = time.time() - (self._prog_start or time.time())
@@ -10232,9 +10235,9 @@ class App(object):
                     if ok:
                         keep.append(a)
                         read[a] = raw
-                self.q.put(("prog", 100.0 * min(i0 + 256, n_old) / max(1, n_old),
+                self.q.put(("prog", 100.0 * min(i0 + 8192, n_old) / max(1, n_old),
                             "再次筛选 %d / %d　剩 %d　已用 %.0f 秒"
-                            % (min(i0 + 256, n_old), n_old, len(keep),
+                            % (min(i0 + 8192, n_old), n_old, len(keep),
                                time.time() - (self._prog_start or time.time()))))
             return keep, read
 
@@ -10709,10 +10712,7 @@ class App(object):
         body = tk.Text(wrap, font=("Consolas", 11), wrap="none", bg="#0f1115",
                        fg="#d7dae0", padx=6, pady=6, borderwidth=0,
                        highlightthickness=0)
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=body.yview)
-        body.configure(yscrollcommand=sb.set)
-        body.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        sb = attach_scroll(wrap, body)
         body.tag_configure("hl", background=SEL_BG, foreground="#ffffff")
         body.tag_configure("edit", background="#7a4a00", foreground="#ffd479")
         body.tag_configure("chg", background="#12572a", foreground="#a6f3b0")   # 和主内存页同一个绿
