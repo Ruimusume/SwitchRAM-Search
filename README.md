@@ -97,5 +97,5 @@ img/img.png         关于页头像
   PC 端与脚本化的交互方式，都直接受他这些工具的启发；`breeze_studio` 里的 Python 实现也是我重要的对照资料。
 - **mdbell** — JNoExsClient / Noexes 原作者。本项目的协议实现（READ / QUERY_MULTI / 0x19 DumpPtr 等）
   来自对其开源客户端与服务端源码的阅读和真机抓包验证。
-- **[Takumi4685](https://github.com/Takumi4685)** — PointerSearcher-SE（MIT）。指针回溯算法的工程参考。
+- **[Takumi4685](https://github.com/Takumi4685)** — PointerSearcher 指针回溯算法的工程参考。
 - **Atmosphere / dmnt** 团队与文档：金手指代码类型表、cheat 加载流程等。
