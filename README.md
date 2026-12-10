@@ -9,6 +9,8 @@
 当然这些工具全是[tomvita](https://github.com/tomvita)这位开发者的功劳；<br>
 我只是习惯了JNoexsClient.jar的使用习惯才做的这个工具；
 
+**Switch RAM Search会比JNoexsClient.jar更加快速稳定精确**
+
 <div align="center"><img src="https://github.com/Ruimusume/SwitchRAM-Search/blob/main/Switch%20RAM%20Search.png?raw=true" /></div>
 
 # 使用方法
