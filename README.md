@@ -95,7 +95,7 @@ img/img.png         关于页头像
 - **[tomvita](https://github.com/tomvita)** — Breeze / Breeze Studio / EdiZon SE / Noexes fork 的作者。
   本项目的指针搜索思路（jump back、按层回溯、Offset Num / Range / last_range）、金手指代码格式、
   PC 端与脚本化的交互方式，都直接受他这些工具的启发；`breeze_studio` 里的 Python 实现也是我重要的对照资料。
-- **mdbell** — JNoExsClient / Noexes 原作者。本项目的协议实现（READ / QUERY_MULTI / 0x19 DumpPtr 等）
+- **[mdbell](https://github.com/mdbell)** — JNoExsClient / Noexes 原作者。本项目的协议实现（READ / QUERY_MULTI / 0x19 DumpPtr 等）
   来自对其开源客户端与服务端源码的阅读和真机抓包验证。
 - **[Takumi4685](https://github.com/Takumi4685)** — PointerSearcher 指针回溯算法的工程参考。
 - **Atmosphere / dmnt** 团队与文档：金手指代码类型表、cheat 加载流程等。
