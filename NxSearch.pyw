@@ -65,6 +65,10 @@ def disasm_one(raw, addr=0):
 
 APP_NAME = "Switch RAM Search (Noexes / Emu)"
 APP_VER = "1.2.1"
+try:
+    sys.setswitchinterval(0.001)   # GIL 每 1 ms 轮转一次，搜索时界面才不卡死
+except (AttributeError, ValueError):
+    pass
 
 # ====================================================================== 协议
 PORT = 7331
@@ -966,6 +970,15 @@ class GdbNx(object):
                 pass
         return r if r not in ("OK", "") else ""
 
+    def _ensure_running(self):
+        """映表枚举 / monitor 命令可能让模拟器把 CPU 挂住：做完后放行一次。
+
+        用户主动停住的（断点，running=False）不放，免得偷偷把游戏甩走。
+        """
+        if getattr(self, "running", True) is False:
+            return
+        self._continue()
+
     def _continue(self):
         """放行：运行中不会有回包，所以只发不等"""
         with self.lock:
@@ -1225,7 +1238,6 @@ class GdbNx(object):
     def prepare(self, resume=True, note=None):
         self.diag = diag = []
         self._clear_stale_watch()           # 上次异常退出遗留的观察点（游戏一跑就停）
-        self._continue()                     # 先让停在入口的模拟器跑起来
         self.wait_main(note=note)
         diag.append("主模块 0x%X" % self.main_addr)
         text = self._info()
@@ -1236,6 +1248,7 @@ class GdbNx(object):
         diag.append("TID %016X  heap=0x%X" % (self.tid, self.heap_addr))
         regs = self.all_regions()
         diag.append("枚举到 %d 段映射" % len(regs))
+        self._ensure_running()               # 枚举完再放行（枚举过程中模拟器会挂住 CPU）
         return self.pid, regs
 
     def build_id(self, start, end, chunk=0x20000, stop=None):
@@ -1876,6 +1889,23 @@ class _PROCESSENTRY32W(ctypes.Structure):
 
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+class MEMORY_BASIC(ctypes.Structure):
+    _fields_ = [("BaseAddress", ctypes.c_void_p),
+                ("AllocationBase", ctypes.c_void_p),
+                ("AllocationProtect", wt.DWORD),
+                ("RegionSize", ctypes.c_size_t),
+                ("State", wt.DWORD),
+                ("Protect", wt.DWORD),
+                ("Type", wt.DWORD)]
+
+
+MEM_COMMIT = 0x1000
+PAGE_GUARD = 0x100
+READABLE_PROTECTS = (0x02, 0x04, 0x08, 0x20, 0x40, 0x80)
+k32.VirtualQueryEx.argtypes = (wt.HANDLE, ctypes.c_void_p, ctypes.POINTER(MEMORY_BASIC),
+                               ctypes.c_size_t)
+k32.VirtualQueryEx.restype = ctypes.c_size_t
+
 k32.ReadProcessMemory.argtypes = (wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
                                   ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
 k32.ReadProcessMemory.restype = wt.BOOL
@@ -2005,6 +2035,7 @@ class FastNx(GdbNx):
     PROC_NAMES = ("eden.exe", "yuzu.exe", "lichii.exe", "eglantine.exe",
                   "ryujinx.exe", "sudachi.exe", "suyu.exe")
     CHUNK = 0x2000000            # 搜索时一块 32 MB
+    WORKERS = min(4, os.cpu_count() or 2)   # 再多也不会更快，但会让 Tk 主线程饿死
     MAX_HITS = 300000            # 候选上限（再多 UI 也翻不完）
 
     def __init__(self, host="127.0.0.1", port=GdbNx.GDB_PORT, timeout=8.0):
@@ -2047,6 +2078,41 @@ class FastNx(GdbNx):
                           % (exe, pid, ctypes.get_last_error()))
         self.hproc, self.pid_host, self.proc_name = h, pid, exe
 
+    def _readable_runs(self, addr, size):
+        """[addr, addr+size) 里镜像真正能读的区间。
+
+        Lichii 的镜像是一大片稀疏映射：一个 32 MB 整块 RPM 会失败（里面有不可读页），
+        以前的搜索就把整块丢掉（目标地址就这么丢的）；按可读段分开读又只有 1 MB/s 的
+        1/30……实测按段读 1.3 GB/s。
+        """
+        out = []
+        hb = self.host_base
+        p = hb + addr                    # 全程用宿主地址算，最后再换算回 guest
+        end = p + size
+        while p < end:
+            mbi = MEMORY_BASIC()
+            got = k32.VirtualQueryEx(self.hproc, ctypes.c_void_p(p),
+                                     ctypes.byref(mbi), ctypes.sizeof(mbi))
+            if not got:                    # 查不了就整段交给 RPM / GDB 兜底
+                out.append([p - hb, end - hb])
+                break
+            base = mbi.BaseAddress or 0
+            b = max(base, p)
+            e = min(base + mbi.RegionSize, end)
+            if e <= p:
+                out.append([p - hb, end - hb])
+                break
+            prot = mbi.Protect & 0xFF
+            if (mbi.State == MEM_COMMIT and not (mbi.Protect & PAGE_GUARD)
+                    and prot in READABLE_PROTECTS):
+                gb, ge = b - hb, e - hb
+                if out and out[-1][1] == gb and len(out[-1]) == 2:
+                    out[-1][1] = ge        # 连着就并起来，少调几次 RPM
+                else:
+                    out.append([gb, ge])
+            p = e
+        return [(a, b) for a, b in out if b > a]
+
     def _rpm(self, addr, n):
         if not self.hproc or n <= 0 or addr < 0 or addr + n > self.guest_size:
             return None
@@ -2063,7 +2129,9 @@ class FastNx(GdbNx):
                                    buf, n, ctypes.byref(got))
         if not ok or got.value != n:
             return None
-        return buf.raw[:n]
+        # 只拷 n 字节：buf.raw 会把整个缓冲（最小 4 MB）复制一遍，
+        # 读 4 字节也拷 4 MB——再次筛选 2 万个地址就是 80 GB 的拷贝。
+        return ctypes.string_at(ctypes.addressof(buf), n)
 
     def _read_range(self, addr, n):
         """先整块 RPM；失败就二分——已提交的部分照样快读，只有真读不到的 64 KB 块才走 GDB。
@@ -2193,6 +2261,7 @@ class FastNx(GdbNx):
             self.main_size = max(0, end - m)
         self.diag.append("直读镜像 0x%X（%s pid %d）"
                          % (self.host_base, self.proc_name, self.pid_host))
+        self._ensure_running()      # 上面又枚举了好几轮映射，最后再放行一次
         return pid, regs
 
     def close(self):
@@ -2252,9 +2321,11 @@ class FastNx(GdbNx):
         return re.compile(head + re.escape(top)), k
 
     def search_first(self, size, value, cond, value2=None, fkind=False,
-                     stop=None, progress=None, align=True):
-        regs = [r for r in self.all_regions() if r.readable and (r.perm & 3) == 3]
-        windows = merge_ranges([(r.addr, r.end) for r in regs])
+                     stop=None, progress=None, align=True, windows=None):
+        if windows is None:
+            regs = [r for r in self.all_regions()
+                    if r.readable and (r.perm & 3) == 3]
+            windows = merge_ranges([(r.addr, r.end) for r in regs])
         total = sum(b - a for a, b in windows)
         step = size if align else 1
         rx = span = None
@@ -2298,76 +2369,202 @@ class FastNx(GdbNx):
         hits, vals = [], {}
         done = 0
         t0 = time.time()
+        needle = pack_val(value, size, fkind)
+        if self.WORKERS > 1 and self.hproc and total > (128 << 20):
+            return self._search_threads(windows, size, step, cond, value, value2,
+                                        fkind, needle, rx, span, skip_zero,
+                                        stop, progress)
+        cap = False
         for a, b in windows:
             addr = a
             while addr < b:
                 if stop and stop():
-                    b = addr
                     break
                 n = min(self.CHUNK, b - addr)
-                data = self._rpm(addr, n)
-                if data is None:
-                    addr += n
-                    done += n
-                    continue
-                if skip_zero and data.count(0) == len(data):
-                    addr += n
-                    done += n
-                    continue
-                if cond == C_EQ:
-                    needle = pack_val(value, size, fkind)
-                SUB = 0x400000
-                for off0 in range(0, len(data), SUB):
-                    part = data[off0:off0 + SUB]
-                    pbase = addr + off0
-                    if skip_zero and len(part) >= 8 and part.count(0) == len(part):
-                        continue
-                    if cond == C_EQ:
-                        i = part.find(needle)
-                        while i >= 0:
-                            if (pbase + i) % step == 0:
-                                hits.append(pbase + i)
-                                vals[pbase + i] = part[i:i + size]
-                                if len(hits) >= self.MAX_HITS:
-                                    break
-                            i = part.find(needle, i + 1)
-                    elif rx is not None:
-                        for m in rx.finditer(part, 0, len(part) - size + 1):
-                            off = m.start() - span
-                            if off < 0 or (pbase + off) % step:
-                                continue
-                            v = unpack_val(part[off:off + size], size, fkind)
-                            if self._match(v, cond, value, value2):
-                                hits.append(pbase + off)
-                                vals[pbase + off] = part[off:off + size]
-                                if len(hits) >= self.MAX_HITS:
-                                    break
-                    else:
-                        for off in range((-pbase) % step, len(part) - size + 1, step):
-                            v = unpack_val(part[off:off + size], size, fkind)
-                            if self._match(v, cond, value, value2):
-                                hits.append(pbase + off)
-                                vals[pbase + off] = part[off:off + size]
-                                if len(hits) >= self.MAX_HITS:
-                                    break
-                    if len(hits) >= self.MAX_HITS:
+                for ra, rb in self._readable_runs(addr, n):
+                    if stop and stop():
                         break
-                if len(hits) >= self.MAX_HITS:
-                    self.last_search_note = "已达 %d 条上限，请再筛一次" % self.MAX_HITS
+                    ln = rb - ra
+                    if self._scan_run(ra, ln, size, step, cond, value, value2,
+                                      fkind, needle, rx, span, skip_zero, hits, vals):
+                        cap = True
+                        break
+                    done += ln
+                    if progress:
+                        progress(done, max(total, 1), len(hits))
+                if cap:
                     break
-                addr += len(data)
-                done += len(data)
-                if progress:
-                    progress(done, max(total, 1), len(hits))
-            if len(hits) >= self.MAX_HITS or (stop and stop()):
+                addr += n
+            if cap or (stop and stop()):
                 break
         sec = time.time() - t0
-        note = "扫了 %.0f MB，%.1f 秒%s" % (done / 1048576.0, sec,
-                                       "（逐槽慢速）" if slow and not hits is None else "")
-        if slow:
-            note += "（这个条件没法预筛）"
-        self.last_search_note = note
+        note = "扫了 %.0f MB，%.1f 秒" % (done / 1048576.0, sec)
+        if cap:
+            self.last_search_note = "已达 %d 条上限，请再筛一次（%s）" % (self.MAX_HITS, note)
+        else:
+            self.last_search_note = note + ("（这个条件没法预筛）" if slow else "")
         return hits, vals
+
+    def _search_threads(self, windows, size, step, cond, value, value2, fkind,
+                        needle, rx, span, skip_zero, stop, progress):
+        """把窗口切成很多段，多个线程各自 RPM + 扫描；RPM 放大 GIL，所以能真并行。"""
+        runs = []
+        for a, b in windows:
+            addr = a
+            while addr < b:
+                k = min(self.CHUNK, b - addr)
+                runs.extend(self._readable_runs(addr, k))
+                addr += k
+        buckets = [[] for _ in range(self.WORKERS)]
+        load = [0] * self.WORKERS
+        for ra, rb in sorted(runs, key=lambda r: r[1] - r[0], reverse=True):
+            i = load.index(min(load))       # 大的先放，尽量均衡
+            buckets[i].append((ra, rb))
+            load[i] += rb - ra
+        total = sum(load)
+        state = {"lock": threading.Lock(), "done": 0, "hits": 0}
+        results = [None] * self.WORKERS
+        t0 = time.time()
+
+        def worker(idx):
+            hits, vals = [], {}
+            for ra, rb in buckets[idx]:
+                if stop and stop():
+                    break
+                if state["hits"] >= self.MAX_HITS:
+                    break
+                ln = rb - ra
+                before = len(hits)
+                self._scan_run(ra, ln, size, step, cond, value, value2,
+                               fkind, needle, rx, span, skip_zero, hits, vals)
+                with state["lock"]:
+                    state["hits"] += len(hits) - before
+                with state["lock"]:
+                    state["done"] += ln
+                    d, hh = state["done"], state["hits"]
+                time.sleep(0)      # 让出 GIL：不然 Tk 主线程几十秒拿不到锁（未响应）
+                if progress:
+                    progress(d, total, hh)
+            results[idx] = (hits, vals)
+
+        ths = [threading.Thread(target=worker, args=(i,), daemon=True)
+               for i in range(self.WORKERS)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+
+        hits, vals = [], {}
+        for r in results:
+            if r:
+                hits.extend(r[0])
+                vals.update(r[1])
+        cap = len(hits) >= self.MAX_HITS
+        if cap:
+            hits = hits[:self.MAX_HITS]
+        sec = time.time() - t0
+        note = "扫了 %.0f MB，%.1f 秒（%d 线程）" % (total / 1048576.0, sec, self.WORKERS)
+        self.last_search_note = ("已达 %d 条上限，请再筛一次（%s）" % (self.MAX_HITS, note)
+                                 if cap else note)
+        return hits, vals
+
+    def _split_readable(self, addr, n, out):
+        """RPM 整块读不了：二分到 64 KB，能读的收下，读不到的丢掉。
+
+        搜索用不到这部分数据，没必要退回 GDB（GDB 读 0.1 GB 要 35 秒）。
+        """
+        d = self._rpm(addr, n)
+        if d is not None:
+            out.append((addr, d))
+            return
+        if n <= 0x10000:
+            return
+        half = n // 2
+        self._split_readable(addr, half, out)
+        self._split_readable(addr + half, n - half, out)
+
+    def _scan_run(self, addr, ln, size, step, cond, value, value2, fkind,
+                  needle, rx, span, skip_zero, hits, vals):
+        """读一段并扫；里面有不可读页就二分跳过。返回 True 表示到了候选上限。"""
+        data = self._rpm(addr, ln)
+        if data is not None:
+            if skip_zero and cond != C_EQ and data.count(0) == len(data):
+                return False
+            return self._scan_buf(data, addr, size, step, cond, value, value2,
+                                  fkind, needle, rx, span, skip_zero, hits, vals)
+        pieces = []
+        self._split_readable(addr, ln, pieces)
+        for pa, piece in pieces:
+            if skip_zero and cond != C_EQ and piece.count(0) == len(piece):
+                continue
+            if self._scan_buf(piece, pa, size, step, cond, value, value2,
+                              fkind, needle, rx, span, skip_zero, hits, vals):
+                return True
+        return False
+
+    def _eq_regex(self, needle):
+        """「等于」用的正则（按 needle 缓存，多线程共用同一份）。"""
+        cache = getattr(self, "_eq_cache", None)
+        if cache is not None and cache[0] == needle:
+            return cache[1]
+        rx = re.compile(re.escape(bytes(needle)))
+        self._eq_cache = (bytes(needle), rx)
+        return rx
+
+    def _scan_buf(self, data, base, size, step, cond, value, value2, fkind,
+                  needle, rx, span, skip_zero, hits, vals):
+        """扫一段连续内存；到候选上限返回 True。"""
+        limit = self.MAX_HITS
+        if cond == C_EQ:
+            # 相等：用 re.finditer。CPython 的 SRE 对固定字节串走 memchr，
+            # 实测比 bytes.find 循环快 4~5 倍（769 → 3628 MB/s）。
+            rx = self._eq_regex(needle)
+            pos = 0
+            while True:                 # 从 i+1 继续找，连着的能重叠命中
+                m = rx.search(data, pos)
+                if m is None:
+                    break
+                i = m.start()
+                if (base + i) % step == 0:
+                    hits.append(base + i)
+                    vals[base + i] = data[i:i + size]
+                    if len(hits) >= limit:
+                        return True
+                pos = i + 1
+            return False
+        SUB = 0x400000
+        for off0 in range(0, len(data), SUB):
+            part = data[off0:off0 + SUB]
+            pbase = base + off0
+            if skip_zero and len(part) >= 8 and part.count(0) == len(part):
+                continue
+            if False:
+                pass
+            elif rx is not None:
+                top = max(0, len(part) - size + 1)
+                for m in rx.finditer(part, 0, top):
+                    off = m.start() - span
+                    if off < 0 or (pbase + off) % step:
+                        continue
+                    v = unpack_val(part[off:off + size], size, fkind)
+                    if self._match(v, cond, value, value2):
+                        hits.append(pbase + off)
+                        vals[pbase + off] = part[off:off + size]
+                        if len(hits) >= limit:
+                            return True
+            else:
+                top = max(0, len(part) - size + 1)
+                for off in range((-pbase) % step, top, step):
+                    v = unpack_val(part[off:off + size], size, fkind)
+                    if self._match(v, cond, value, value2):
+                        hits.append(pbase + off)
+                        vals[pbase + off] = part[off:off + size]
+                        if len(hits) >= limit:
+                            return True
+        return False
+
+
+# ====================================================================== 搜索
 
 
 # ====================================================================== 搜索
@@ -3918,6 +4115,8 @@ class App(object):
         self._mv_apply = None        # 弹窗打开时，主页面改字节同步给它
         self._buf_start = 0          # 内存页当前缓冲的起始地址（0x2000 一段）
         self.q = queue.Queue()
+        self._prog_lock = threading.Lock()
+        self._prog_t = 0.0
         root.title("%s v%s - by露易娘" % (APP_NAME, APP_VER))
         _icon = resource_path(os.path.join("img", "app.ico"))   # 窗口 / 任务栏 / 弹窗都用 img\app.ico
         if os.path.exists(_icon):
@@ -3943,6 +4142,8 @@ class App(object):
         root.after(60, self.pump)
         root.after(120, self.auto_tick)
         root.after(250, self.flash_tick)
+        root.update_idletasks()      # 先把布局算完
+        root.deiconify()             # 再显示：窗口一出现就是搭好的样子
 
     def _build(self):
         bar = ttk.Frame(self.root, padding=(8, 6))
@@ -3957,9 +4158,7 @@ class App(object):
         self.b_disc.pack(side="left")
         self.b_emu = ttk.Button(bar, text="连接模拟器", command=self.connect_emu)
         self.b_emu.pack(side="left", padx=(10, 0))
-        Tip(self.b_emu, "连本机模拟器：直接读模拟器进程里的内存镜像（不需要 emuhost，\n"
-                        "扫完全部可写内存约 3 秒）；读不到镜像时自动退回 GDB Stub（慢）。\n"
-                        "连上后禁用 IP 和「连接」，搜索范围固定为「全部可读写」。")
+        Tip(self.b_emu, "模拟器开启GDB端口6543")
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Button(bar, text="暂停", width=6, command=self.do_pause).pack(side="left")
         ttk.Button(bar, text="继续", width=6, command=self.do_resume).pack(side="left", padx=4)
@@ -4033,9 +4232,10 @@ class App(object):
         lhead = ttk.Frame(left)
         lhead.pack(fill="x")
         ttk.Label(lhead, text="内存映射").pack(side="left")
-        b_ref = ttk.Button(lhead, text="刷新", width=5, command=self.memmap_refresh)
-        b_ref.pack(side="right")
-        Tip(b_ref, "重新向模拟器 / Switch 枚举一次映射表（游戏加载中映射会一段段多出来）")
+        self.b_memmap = ttk.Button(lhead, text="刷新", width=5,
+                                   command=self.memmap_refresh)
+        self.b_memmap.pack(side="right")
+        self.b_memmap.config(state="disabled")     # 没连接之前不让点
         lwrap = ttk.Frame(left)
         lwrap.pack(fill="both", expand=True, pady=(4, 0))
         self.meminfo = ttk.Treeview(lwrap, columns=("type", "start", "end", "perm"),
@@ -8835,11 +9035,22 @@ class App(object):
         threading.Thread(target=work, daemon=True).start()
 
     def pump(self):
-        while True:
+        for _ in range(200):            # 一次最多 200 条，剩下的下一拍再处理
             try:
                 item = self.q.get_nowait()
             except queue.Empty:
                 break
+            if item[0] == "prog":       # 进度只取最新：中间那些丢掉
+                while True:
+                    try:
+                        nxt = self.q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt[0] == "prog":
+                        item = nxt
+                    else:
+                        self.q.queue.appendleft(nxt)
+                        break
             try:
                 if item[0] == "page":
                     self.refreshing = False
@@ -8859,6 +9070,12 @@ class App(object):
         self.root.after(60, self.pump)
 
     def progress(self, done, total, extra=0):
+        """进度回调（可能来自多个线程）：限到 10 次/秒，否则主线程光刷界面就卡死。"""
+        now = time.time()
+        with self._prog_lock:
+            if now - self._prog_t < 0.1:
+                return
+            self._prog_t = now
         self.q.put(("prog", 100.0 * done / max(1, total),
                     "%.1f / %.1f MB   %.0f%%   命中 %d"
                     % (done / (1 << 20), total / (1 << 20),
@@ -8909,6 +9126,19 @@ class App(object):
                  self._attached, "等待游戏加载（最长 180 秒）…",
                  on_error=self._attach_fail)
 
+    def _memmap_btn_state(self):
+        """刷新按钮：只有「连着模拟器」时可点。实机映射每次现查，刷它没意义。"""
+        try:
+            if not self.n:
+                st = "disabled"
+            elif getattr(self.n, "is_emu", False):
+                st = "normal" if not getattr(self, "_scanning", False) else "disabled"
+            else:
+                st = "disabled"
+            self.b_memmap.config(state=st)
+        except (AttributeError, tk.TclError):
+            pass
+
     def _lock_conn(self, busy):
         """连上后锁住 IP / 连接 / 模拟器；断开后恢复。"""
         state = "disabled" if busy else "normal"
@@ -8929,7 +9159,9 @@ class App(object):
         """
         self._emu = bool(emu)
         if emu:
-            self.scope.set(SC_ALL)
+            # 模拟器也允许挑范围（Breeze 默认扫「全部可写区」，对应这里的全部可读写）
+            if self.scope.get() not in SCOPES:
+                self.scope.set(SC_ALL)
             self.on_scope()
         self._lock_scope(self._locked)
 
@@ -8963,6 +9195,7 @@ class App(object):
         else:
             self.root.after(120, self._bid_scan)
         self._refresh_tab_state()      # Watch 页签：模拟器才能点
+        self._memmap_btn_state()       # 刷新按钮：只有模拟器可点
         if emu:
             self.root.after(2500, self._memmap_auto_refresh)   # 游戏还在加载，稍后再刷几次
 
@@ -9005,6 +9238,7 @@ class App(object):
             label.config(text="BID -")
         self._mem_reset()
         self._lock_conn(False)
+        self._memmap_btn_state()
         self._emu_scope(False)
         self.info.config(text="未连接")
         self._refresh_tab_state()
@@ -9078,6 +9312,10 @@ class App(object):
             return
         if getattr(self, "_scanning", False) or getattr(self, "ptr_busy", False):
             return
+        if not getattr(self.n, "is_emu", False):
+            if not quiet:
+                self.status.config(text="实机不用刷新：每次搜索都按当前映射现查")
+            return
         old = len(self.regions or [])
 
         def job():
@@ -9089,6 +9327,13 @@ class App(object):
         def done(regs):
             self.regions = regs
             self.refresh_scopes()
+            self._memmap_btn_state()
+            # 枚举映射会让模拟器挂住 CPU：刷完放行一次，游戏才不会停在那
+            if getattr(self.n, "is_emu", False):
+                try:
+                    self.n._ensure_running()
+                except (AttributeError, NxError, OSError):
+                    pass
             n_now = len(regs)
             if not quiet or n_now != old:
                 self.status.config(text="映射已刷新：%d 段%s"
@@ -9285,6 +9530,24 @@ class App(object):
 
     def scope_windows(self):
         sc = self.scope.get()
+        if getattr(self, "_emu", False) and self.n and sc != SC_RANGE:
+            hlo = getattr(self.n, "heap_addr", 0) or 0
+            hhi = getattr(self.n, "heap_end", 0) or 0
+            rw = [(r.addr, r.end) for r in self.regions
+                  if r.readable and (r.perm & 3) == 3]
+            if sc == SC_HEAP and hlo and hhi:
+                return merge_ranges([(max(a, hlo), min(b, hhi)) for a, b in rw
+                                     if b > hlo and a < hhi])
+            if sc == SC_MAINHEAP:
+                wins = rw
+                if hlo and hhi:
+                    wins = [(max(a, hlo), min(b, hhi)) for a, b in rw
+                            if b > hlo and a < hhi]
+                lo, hi = self.main_range()
+                if lo:
+                    wins.append((lo, hi))
+                return merge_ranges(wins)
+            return merge_ranges(rw)
         if sc == SC_RANGE:
             lo = int(self.lo.get().strip(), 16)
             hi = int(self.hi.get().strip(), 16)
@@ -9333,7 +9596,7 @@ class App(object):
 
     def _lock_scope(self, locked):
         """首次搜索后范围也不能再改，直到重置；模拟器上则一直是灰的。"""
-        frozen = bool(locked) or getattr(self, "_emu", False)
+        frozen = bool(locked)      # 模拟器也能选范围，只是首次搜索后会锁
         try:
             self.scope.config(state="disabled" if frozen else "readonly")
             self.lo.config(state="disabled" if frozen else "normal")
@@ -9400,7 +9663,7 @@ class App(object):
             if sf is not None:
                 return sf(size, value, cond, value2, fkind,
                           stop=lambda: self.stop, progress=self.progress,
-                          align=align)
+                          align=align, windows=ws)
             try:
                 self.n.pause()
             except NxError:
@@ -10970,6 +11233,7 @@ class App(object):
 
 def main():
     root = tk.Tk()
+    root.withdraw()          # 先把空窗口藏起来：不然搭界面的那一秒会先闪一个小白窗
     App(root)
     root.mainloop()
 
