@@ -98,4 +98,4 @@ img/img.png         关于页头像
 - **[mdbell](https://github.com/mdbell)** — JNoExsClient / Noexes 原作者。本项目的协议实现（READ / QUERY_MULTI / 0x19 DumpPtr 等）
   来自对其开源客户端与服务端源码的阅读和真机抓包验证。
 - **[Takumi4685](https://github.com/Takumi4685)** — PointerSearcher 指针回溯算法的工程参考。
-- **Atmosphere / dmnt** 团队与文档：金手指代码类型表、cheat 加载流程等。
+- **Atmosphere / dmnt** 团队与文档：[金手指代码类型表](https://github.com/Atmosphere-NX/Atmosphere/blob/master/docs/features/cheats.md)、cheat 加载流程等。
