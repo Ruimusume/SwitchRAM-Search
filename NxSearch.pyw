@@ -111,7 +111,8 @@ READ_CHUNK = 0x2000000     # 实机一次要 32 MB（服务端 8 KB 流式回；
 # 它没有「每节点候选数」，也没有「末跳单独限制」——hexmaxoff 对每一跳都一样
 PTR_DEPTH, PTR_RANGE = 4, 0x800
 PTR_MAXNODE = 40000
-PTR_NUM = 1                   # 旧配置兼容用，逻辑里已经不看它了
+EMU_OFFSETNUM = True          # 模拟器也用 Offset Num（候选）截断；改 False 就回到 Breeze 的「只按每层节点上限」
+PTR_NUM = 1                   # 「候选(Offset Num)」输入框的默认值
 PTR_BUDGET, PTR_CHAINS = 120, 50
 TAB_PINK = "#FF346F"            # 选中页签 / 列表选中的主色（统一色系）
 MEM_WIN_W = 710                  # 弹窗内存查看的宽度（工具条一行放得下）
@@ -4494,11 +4495,12 @@ class App(object):
 
         wrap = ttk.Frame(right)
         wrap.pack(fill="both", expand=True, pady=(4, 0))
-        self.tree = ttk.Treeview(wrap, columns=("addr", "old", "val", "bytes"),
+        self.tree = ttk.Treeview(wrap, columns=("addr", "heap", "old", "val", "bytes"),
                                  show="headings", style="Grid.Treeview")
         self.tree.tag_configure("odd", background="#FFF0F3")
-        for c, txt, w in (("addr", "地址", 110), ("old", "上次值", 105),
-                          ("val", "当前值", 105), ("bytes", "字节", 120)):
+        for c, txt, w in (("addr", "地址", 70), ("heap", "heap", 100),
+                          ("old", "上次值", 100), ("val", "当前值", 100),
+                          ("bytes", "字节", 110)):
             self.tree.heading(c, text=txt)
             self.tree.column(c, width=w, anchor="center")
         attach_scroll(wrap, self.tree)
@@ -4508,6 +4510,7 @@ class App(object):
         self.hit_menu.add_command(label="跳转到内存页", command=self.open_hit)
         self.hit_menu.add_command(label="复制地址", command=self.copy_hit_addr)
         self.hit_menu.add_command(label="计算 heap+ 表达式", command=self.heap_from_hit)
+        self.hit_menu.add_command(label="复制 heap+", command=self.copy_hit_heap)
         self.hit_menu.add_command(label="指针扫描这个地址", command=self.ptr_from_hit)
         self.hit_menu.add_command(label="添加到监视列表", command=self.hit_to_watch)
         self.hit_menu.add_command(label="制作金手指…", command=self.hit_to_cheat)
@@ -6238,15 +6241,15 @@ class App(object):
         self.p_depth.pack(side="left")
         Tip(self.p_depth, "最多往回跳几层（一个指针里最多几跳）")
 
-        # 实机专用：每节点候选数（= PS-SE 的 Offset Num）。Breeze 没有这个参数，
-        # 模拟器用「每层节点上限」代替，所以下面会按后端隐藏/显示
+        # 每节点候选数（= PS-SE 的 Offset Num）。Breeze 的 ptrscan 没有这个参数，
+        # 只用「每层节点上限」；要不要在模拟器上也启用由 EMU_OFFSETNUM 控制
         self.num_box = ttk.Frame(row)
         ttk.Label(self.num_box, text="候选(Offset Num)").pack(side="left", padx=(8, 2))
         self.p_num = ttk.Entry(self.num_box, width=4)
         self.p_num.insert(0, str(conf.get("num", PTR_NUM)))
         self.p_num.pack(side="left")
-        Tip(self.p_num, "每个节点只保留最近的几条候选源（实机 = PS-SE 的 Offset Num）；"
-                        "模拟器上不需要：那边用「每层节点上限」控制")
+        Tip(self.p_num, "每个节点只保留最近的几条候选源（PS-SE 的 Offset Num）。\n"
+                        "设 1 = 只留最近的一条（链少但快）；设大些结果更多也更慢。")
 
         for txt, key, dflt, w, tip in (
                 ("范围(Max Offset)", "range", PTR_RANGE, 7,
@@ -6275,8 +6278,7 @@ class App(object):
         row2.pack(fill="x", pady=(6, 0))
         self.b_psearch = ttk.Button(row2, text="搜索", width=8, command=self.ptr_search)
         self.b_psearch.pack(side="left")
-        Tip(self.b_psearch, "没索引会自动抓一次（约 10 秒）；按你填的参数搜；"
-                           "高级里可以关掉「自动放大范围」")
+        Tip(self.b_psearch, "没索引会自动抓一次（约 10 秒）；按你填的参数搜")
         self.b_pstop = ttk.Button(row2, text="停止", width=6, command=self.ptr_stop_now)
         self.b_pstop.pack(side="left", padx=4)
         ttk.Button(row2, text="清空", width=6, command=self.ptr_clear).pack(side="left")
@@ -6323,11 +6325,6 @@ class App(object):
         self.p_budget.pack(side="left")
         Tip(self.p_budget, "一次搜索最多跑多少秒，超时就带着已有结果返回；一般不用改")
         ttk.Label(adv, text="秒").pack(side="left", padx=(2, 0))
-        self.p_ladder = tk.BooleanVar(value=bool(conf.get("ladder", True)))
-        cb_lad = ttk.Checkbutton(adv, text="找不到时自动放大范围", variable=self.p_ladder)
-        cb_lad.pack(side="left", padx=(14, 0))
-        Tip(cb_lad, "勾上：按你填的范围没找到时，自动 ×4 重试（共享上面的时间上限）；\n"
-                    "不勾：只按你填的范围搜一次，0 条就是 0 条（不会再改你的输入框）")
 
         frow = ttk.Frame(self.ptr_advbox)
         frow.pack(fill="x", pady=(6, 0))
@@ -6336,10 +6333,17 @@ class App(object):
         ttk.Checkbutton(frow, text="数值", variable=self.f_chk_value).pack(side="left", padx=(4, 2))
         self.f_value = ttk.Entry(frow, width=12)
         self.f_value.pack(side="left")
+        self.f_hex = tk.BooleanVar(value=bool(conf.get("fhex", True)))
+        self.f_hex_chk = ttk.Checkbutton(frow, text="HEX", variable=self.f_hex)
+        self.f_hex_chk.pack(side="left", padx=(4, 0))
+        Tip(self.f_hex_chk, "勾上 = 过滤值按十六进制解析（FF = 255）；不勾 = 十进制；\n"
+                            "不管勾没勾，写成 0x 开头都按十六进制")
         self.f_type = ttk.Combobox(frow, values=list(TYPES), width=9, state="readonly")
         self.f_type.set(conf.get("ftype") or "4 字节")
         self.f_type.pack(side="left", padx=(4, 0))
-        Tip(self.f_type, "按这个宽度读落地地址处的值来比较；整数填十六进制，浮点写小数")
+        self.f_type.bind("<<ComboboxSelected>>", lambda e: self._ftype_sync())
+        Tip(self.f_type, "按这个宽度读落地地址处的值来比较；浮点类型按小数解析，不看 HEX")
+        self._ftype_sync()
         self.f_chk_prefix = tk.BooleanVar(value=False)
         ttk.Checkbutton(frow, text="基址", variable=self.f_chk_prefix).pack(side="left", padx=(10, 2))
         self.f_prefix = ttk.Entry(frow, width=26)
@@ -7060,7 +7064,6 @@ class App(object):
         p["all"] = bool(self.p_all.get())
         if p["all"]:
             p["chains"] = 0          # 0 = 不限
-        p["ladder"] = bool(self.p_ladder.get())
         return p
 
     def _ptr_params_ok(self):
@@ -7077,9 +7080,10 @@ class App(object):
                             "num": int(self.p_num.get() or PTR_NUM),
                             "chains": int(self.p_chains.get() or PTR_CHAINS),
                             "all": bool(self.p_all.get()),
-                            "ladder": bool(self.p_ladder.get()),
                             "budget": int(self.p_budget.get() or PTR_BUDGET),
-                            "type": self.p_type.get()}
+                            "type": self.p_type.get(),
+                            "ftype": self.f_type.get(),
+                            "fhex": bool(self.f_hex.get())}
         save_conf(self.conf)
 
     def ptr_from_header(self):
@@ -7302,7 +7306,7 @@ class App(object):
     def ptr_save_scan(self, chains, p, rng, last, main):
         if not chains:
             return
-        # range 存用户填的值（载入时原样填回去），used 存实际搜到的范围（自动放大后可能不同）
+        # range 存用户填的值（载入时原样填回去），used 存实际用的范围（填得比 0x800 小时会抬到 0x800）
         head = ("# scan %s target=%X depth=%d range=%X last=%X num=%d main=%X count=%d used=%X\n"
                 % (time.strftime("%Y-%m-%d %H:%M:%S"), p["target"], p["depth"],
                    p.get("range", rng), last, p.get("num", 0), main, len(chains), rng))
@@ -7697,45 +7701,23 @@ class App(object):
         self.ptr_keep = set()
         self.ptr_render()
 
-        # 0 条就自动把范围放大 4 倍重试；但**共享一个总时间上限**，
-        # 否则 6 次 × 45 秒 = 最多要等 4 分半（Breeze 一次扫完就返回）
+        # 只按你填的范围搜一次（0 条就是 0 条，不再自动放大重试）
         asked = p["range"]
-        ladder = []
-        if p.get("ladder", True):
-            r = max(0x800, asked)
-            while True:
-                ladder.append(r)
-                if r >= 0x400000 or len(ladder) >= 4:
-                    break
-                r *= 4
-        else:
-            ladder = [max(0x800, asked)]      # 用户说不要放大：就只搜这一个范围
+        rng = max(0x800, asked)           # 填得比 0x800 小就抬到 0x800
+        budget = max(5, p["budget"])
 
         def job():
             t0 = time.time()
-            deadline = t0 + max(5, p["budget"])
-            tried = []
-            for i, r in enumerate(ladder):
-                if self.ptr_stop:
-                    break
-                left = deadline - time.time()
-                if left <= 0.5:
-                    break
-                # 最后一档把剩下的时间全给它，前面每档最多分一半（留余地给后面的重试）
-                part = left if i == len(ladder) - 1 else min(left * 0.5, max(8.0, left / 3.0))
-                last = ptr_last_for(r)
-                self.q.put(("status", "范围 0x%X：搜索中…（还剩 %.0f 秒）" % (r, left)))
-                ch = ix.chains(p["target"], p["depth"], r, PTR_MAXNODE,
-                               part, p["chains"] or PTR_CHAIN_MAX,
-                               stop=lambda: self.ptr_stop,
-                               num=None if p["emu"] else p["num"])
-                tried.append((r, last, len(ch)))
-                if ch:
-                    return ch, time.time() - t0, r, last, tried
-            return [], time.time() - t0, ladder[-1], 0, tried
+            last = ptr_last_for(rng)
+            self.q.put(("status", "范围 0x%X：搜索中…（最多 %.0f 秒）" % (rng, budget)))
+            ch = ix.chains(p["target"], p["depth"], rng, PTR_MAXNODE,
+                           budget, p["chains"] or PTR_CHAIN_MAX,
+                           stop=lambda: self.ptr_stop,
+                           num=self._ptr_num_arg(p))
+            return ch, time.time() - t0, last
 
         def done(r):
-            ch, sec, rng, last, tried = r
+            ch, sec, last = r
             self.ptr_chains = ch
             self.ptr_render()
             if ch:
@@ -7744,8 +7726,8 @@ class App(object):
                 if rng == asked:
                     detail = "范围 0x%X、末段 0x%X" % (rng, last)
                 else:
-                    detail = ("你填的 0x%X 没找到，自动放大到 0x%X（末段 0x%X）"
-                              % (asked, rng, last))
+                    detail = ("范围 0x%X、末段 0x%X（你填的 0x%X 太小，按最低 0x800 搜）"
+                              % (rng, last, asked))
                 self.ptr_level_lbl.config(text="整段搜索：%d 个指针（%s）" % (len(ch), detail))
                 self.status.config(text="搜索完成：%d 个指针，%.1f 秒（%s）"
                                         % (len(ch), sec, detail))
@@ -7753,12 +7735,9 @@ class App(object):
                     self.ptr_verify()
             else:
                 self.ptr_level_lbl.config(text="整段搜索：0 个指针")
-                if p.get("ladder", True):
-                    txt = ("0 个指针（你填的 0x%X 到 0x%X 都试过了）。可以再加大范围/候选数，"
-                           "或用「开始+逐层」看候选" % (ladder[0], ladder[-1]))
-                else:
-                    txt = ("0 个指针（只搜了你填的范围 0x%X）。可以加大范围/候选数重试" % asked)
-                self.status.config(text=txt)
+                self.status.config(text="0 个指针（只搜了范围 0x%X）。"
+                                        "可以加大范围 / 候选数重试，或用「开始+逐层」看候选"
+                                        % rng)
 
         self.run(job, done, "搜索指针…",
                  on_error=lambda m: messagebox.showerror("指针搜索", m))
@@ -7815,7 +7794,7 @@ class App(object):
         def job():
             t0 = time.time()
             nxt, found = ix.expand(frontier, p["range"], PTR_MAXNODE,
-                                   None if p["emu"] else p["num"], blocked)
+                                   self._ptr_num_arg(p), blocked)
             new = []
             for key in found:
                 if key in self.ptr_seen:
@@ -7864,7 +7843,7 @@ class App(object):
             rows = []
             for q, offs, hist in frontier:
                 rows.extend(ix.candidates(q, p["range"],
-                                          None if p["emu"] else p["num"], cap=400))
+                                          self._ptr_num_arg(p), cap=400))
                 if len(rows) >= 4000:
                     break
             return rows
@@ -7919,6 +7898,14 @@ class App(object):
         ttk.Label(win, text="共 %d 条候选（每节点最多列 400 条，总共最多 4000 条）"
                            % len(rows), anchor="w", padding=(8, 0, 8, 6)).pack(fill="x")
 
+    def _ftype_sync(self):
+        """浮点类型不需要十六/十进制之分：把 HEX 勾选框置灰。"""
+        try:
+            self.f_hex_chk.config(
+                state="disabled" if self.f_type.get() in FLOAT_TYPES else "normal")
+        except (tk.TclError, AttributeError):
+            pass
+
     def _ptr_filter_expected(self, size):
         txt = self.f_value.get().strip()
         if not txt:
@@ -7927,8 +7914,14 @@ class App(object):
         try:
             if isf:
                 return pack_val(float(txt), size, True)
-            t = txt.replace("0x", "").replace("0X", "")
-            return pack_val(int(t, 16), size, False)
+            t = txt.replace(" ", "")
+            if t.lower().startswith("0x"):        # 写了 0x 就按十六进制，不看勾选
+                v = int(t, 16)
+            elif self.f_hex.get():
+                v = int(t, 16)
+            else:
+                v = int(t, 10)
+            return pack_val(v, size, False)
         except ValueError:
             raise ValueError("过滤值格式不对：%s" % txt)
 
@@ -9570,13 +9563,19 @@ class App(object):
                  self._attached, "等待游戏加载（最长 180 秒）…",
                  on_error=self._attach_fail)
 
+    def _ptr_num_arg(self, p):
+        """这次搜索要不要按 Offset Num 截断每节点候选；None = 不限（Breeze 语义）。"""
+        if p.get("emu") and not EMU_OFFSETNUM:
+            return None
+        return p["num"]
+
     def _ptr_num_toggle(self, emu):
-        """实机才显示 Offset Num 输入框（模拟器隐藏）。"""
+        """Offset Num 输入框：实机一直显示；模拟器看 EMU_OFFSETNUM。"""
         box = getattr(self, "num_box", None)
         if box is None:
             return
         try:
-            if emu:
+            if emu and not EMU_OFFSETNUM:
                 box.pack_forget()
             else:
                 before = getattr(self, "_ptr_lbls", {}).get("range")
@@ -10454,6 +10453,30 @@ class App(object):
     def _redraw_rows(self):
         self._refresh_rows(TYPES[self.vtype.get()])
 
+    def _heap_expr_of(self, addr):
+        """地址 → heap+偏移 表达式；不在 heap 里（或还没连上）返回 "-"。"""
+        base = self.heap_first()
+        if not base or addr < base:
+            return "-"
+        return "heap+%X" % (addr - base)
+
+    def copy_hit_heap(self):
+        """右键：复制选中行的 heap+ 完整表达式。"""
+        addr = self._hit_sel_addr()
+        if not addr:
+            return
+        expr = self._heap_expr_of(addr)
+        if expr == "-":
+            base = self.heap_first()
+            if not base:
+                self.status.config(text="还没连上游戏，不知道 heap 头在哪")
+            else:
+                self.status.config(text="0x%X 不在 heap 里（heap 从 0x%X 开始）"
+                                        % (addr, base))
+            return
+        self.copy_text(expr)
+        self.status.config(text="已复制 " + expr)
+
     def _row_vals(self, a, size):
         f = self._is_float()
         raw = self._vals.get(a)
@@ -10469,7 +10492,7 @@ class App(object):
                 else fmt_val(old, size, f)
         else:
             o = "-"
-        return (addr_plain(a), o, cur, bs)
+        return (addr_plain(a), self._heap_expr_of(a), o, cur, bs)
 
     def fetch_vals(self, size, addrs=None):
         """后台读取当前页候选的值（不再扫全量）。"""
