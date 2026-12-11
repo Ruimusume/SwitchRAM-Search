@@ -35,7 +35,10 @@ import time
 from array import array
 import tkinter as tk
 import webbrowser
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox
+from tkinter import filedialog as _fd
+
+filedialog = _fd          # App.__init__ 里会用 _MsgBox 包一层（弹窗居中到主窗口）
 
 try:                                       # 反汇编/汇编：没装也能用，只是钩子做不了
     import capstone
@@ -66,6 +69,7 @@ def disasm_one(raw, addr=0):
 APP_NAME = "Switch RAM Search (Noexes / Emu)"
 APP_VER = "1.2.2"
 CHEAT_HOLD_MS = 300     # 勾选后每隔这么久重写一次（锁值）
+WATCH_HOLD_MS = 300     # 监视列表锁定行：每隔这么久重写一次（不依赖「自动刷新」）
 try:
     sys.setswitchinterval(0.001)   # GIL 每 1 ms 轮转一次，搜索时界面才不卡死
 except (AttributeError, ValueError):
@@ -947,6 +951,8 @@ class GdbNx(object):
         # 数据观察点（谁读写了这个地址）
         self.watch_hits = []
         self.watch_error = ""
+        self.watch_dense = False
+        self._watch_used = False      # 本次连接装过观察点（关窗时要确保拆干净）
         self.watch_running = False
         self.watch_addr = 0
         self.watch_size = 0
@@ -1426,11 +1432,13 @@ class GdbNx(object):
         return True
 
     def watch_start(self, addr, size, kind="w", max_hits=2000):
-        """addr/size：要盯的字节；kind：r / w / rw。后台线程自己跑、自己跳步。"""
+        """addr/size：要盯的字节；kind：r / w / rw；max_hits=0 表示不限次数。"""
         self.watch_stop()
         self.watch_addr, self.watch_size = addr, size
         self.watch_kind, self.watch_max = kind, max_hits
         self.watch_hits, self.watch_error = [], ""
+        self.watch_dense = False
+        self._watch_used = True
         self._watch_prev = b""
         self._pending = []
         self._watch_stop.clear()
@@ -1600,7 +1608,7 @@ class GdbNx(object):
         self._watch_stop.set()
         t = self._watch_thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(1.5)
+            t.join(4.0)      # 单步最多等 2 秒；给足时间，别在它爬到一半时抽掉 socket
         self._watch_thread = None
         self.watch_running = False
         self._pending = []
@@ -1661,13 +1669,33 @@ class GdbNx(object):
         pkt = self._skip_to_step_done(2.0)
         if not pkt:
             raise NxError("单步没有回包（模拟器可能停了）")
-        if not self._watch_on and self.watch_addr:
+        if not self._watch_on and self.watch_addr and not self._watch_stop.is_set():
             self._z_set(True)
+
+    def _access_kind(self, pc, raw=None):
+        """这条指令到底是读还是写：看汇编助记符。判不出来返回 ""。
+
+        同一条指令的访问类型永远一样，调用方按 PC 缓存就行，不会重复反汇编。
+        """
+        if raw is None:
+            d, err = self.read(pc, 4)
+            if err or len(d) < 4:
+                return ""
+            raw = d
+        m = disasm_one(raw, pc).split(" ", 1)[0].lower()
+        if not m or len(m) > 8:            # 没装 capstone 时是十六进制，不是助记符
+            return ""
+        if m.startswith("st") or m.startswith("swp") or m.startswith("cas"):
+            return "写"
+        if m.startswith("ld"):
+            return "读"
+        return ""
 
     def _watch_loop(self):
         label = {"r": "读", "w": "写", "rw": "读/写"}.get(self.watch_kind, "写")
         seen = {}
         times = []
+        kinds = {}          # pc → 读/写：同一条指令只判一次
         try:
             with self.lock:
                 self._send("c")                       # 放行；运行中不会有回包
@@ -1705,10 +1733,19 @@ class GdbNx(object):
                             stack = self.read(sp, 0x80)[0] or b""
                     before, self._watch_prev = self._watch_prev, val
                     mt = re.search(r"thread:([0-9A-Fa-f]+)", pkt)
+                    # 选了「读写」时，按这条指令的真实访问类型分开标
+                    lab = label
+                    if self.watch_kind == "rw":
+                        k = kinds.get(pc)
+                        if k is None:
+                            k = self._access_kind(pc, raw if rich else None) or ""
+                            kinds[pc] = k
+                        if k:
+                            lab = k
                     self.watch_hits.append({
                         "n": len(self.watch_hits) + 1,
                         "time": time.time(),
-                        "kind": label,
+                        "kind": lab,
                         "pc": pc,
                         "insn": disasm_one(raw, pc) if raw else "",
                         "raw": raw.hex().upper(),
@@ -1722,17 +1759,22 @@ class GdbNx(object):
                         "before": before.hex().upper(),
                         "thread": mt.group(1) if mt else "",
                     })
-                    if len(self.watch_hits) >= self.watch_max:
+                    if self.watch_max and len(self.watch_hits) >= self.watch_max:
                         self.watch_error = "已到 %d 次上限，自动停止" % self.watch_max
                         break
-                    # 安全阀：命中太密（热点地址）会把模拟器拖死，宁可自动停
+                    # 命中太密：只提醒，不停（一直监到手动停，和 Breeze 一样）
                     times.append(time.time())
                     if len(times) > 120:
                         del times[:-120]
                     if len(times) == 120 and times[-1] - times[0] < 2.0:
-                        self.watch_error = ("命中太快（每秒 60+ 次），已自动停止；"
-                                            "这是热点地址，换个地址或缩小字节范围再试")
-                        break
+                        if not self.watch_dense:
+                            self.watch_dense = True
+                            self.watch_error = ("命中很密（60+ 次/秒），游戏会变卡；"
+                                               "监视会继续跑，要停点「停止」")
+                        if n_seen > 0 and len(self.watch_hits) > 50000:
+                            self._step_over()      # 列表太大时重复命中降采样，防吃内存
+                            self._send("c")
+                            continue
                     self._step_over()
                     self._send("c")
         except NxError as e:
@@ -1747,7 +1789,7 @@ class GdbNx(object):
                     if self._watch_on:
                         self._z_set(False)
                     self._send("c")
-            except (OSError, NxError):
+            except (OSError, NxError, AttributeError):
                 pass
 
     def current_pid(self):
@@ -1769,16 +1811,18 @@ class GdbNx(object):
         """关连接前把观察点收掉、告诉 stub 调试器要走了（不然游戏会停在断点上）。"""
         try:
             if self.sock:
-                if self._watch_on:
+                if self._watch_on or self._watch_used:
                     self._watch_stop.set()
+                    self.watch_running = False
                     try:
                         with self.lock:
                             self.sock.sendall(b"\x03")
                             self._read_packet_timeout(0.4)
-                            self._z_set(False)
+                            self._z_set(False)      # z2/z3 撤一遍；没装过就是空操作
                             self._send("c")
                     except (OSError, NxError):
                         pass
+                    self._watch_used = False
                 try:                     # D = detach：stub 会清掉断点/观察点并让游戏继续
                     if not getattr(self, "running", True):
                         # 停着直接 detach，eden 的 stub 线程有时会直接退出（端口就没人监听了）
@@ -3027,13 +3071,14 @@ def cheat_lines(region, base, offs, size, value, reg=0xF):
 def cheat_writes(lines, read, main=0, heap=0):
     """把一段金手指代码走一遍，返回 [(地址, 宽度, 值)]，供 Noexes 直接写入。
 
-    只支持能自己算出地址和值的类型：0/4/5/6/7/9。条件、循环、按键、
-    保存/恢复寄存器、静态寄存器、代码补丁一律报错——宁可不写，也不瞎写。
+    支持静态写入类：0/4/5/6/7/9。ASM 钩子导出后就全是一串 04000000 写入，
+    所以同样能跑；条件/循环/按键是 Atmosphere 虚拟机的运行时指令，这里不执行。
     """
-    words = []
-    for raw in lines:
+    words, owner = [], []
+    for li, raw in enumerate(lines, 1):
         for p in raw.split():
             words.append(int(p, 16))
+            owner.append(li)
     regs = [0] * 16
     out = []
     i = 0
@@ -3072,7 +3117,7 @@ def cheat_writes(lines, read, main=0, heap=0):
             at = (regs[r] if mode == 1 else base(m)) + a40
             data, err = read(at, width)
             if err or len(data or b"") < width:
-                raise ValueError("指针在 0x%X 读不通" % at)
+                raise ValueError("第 %d 行：指针在 0x%X 读不通" % (owner[i], at))
             regs[r] = int.from_bytes(data[:width], "little")
             i += 2
         elif t == 0x6:
@@ -3093,17 +3138,26 @@ def cheat_writes(lines, read, main=0, heap=0):
                 regs[r] = arith(op, regs[s], regs[s2], width)
                 i += 1
         else:
-            raise ValueError("类型 %X 的金手指 Noexes 自己算不了（条件/循环/按键/ASM）" % t)
+            raise ValueError("第 %d 行：类型 %X 是 Atmosphere 虚拟机指令（条件/循环/按键），"
+                             "本工具只会算静态写入" % (owner[i], t))
     if not out:
         raise ValueError("这条金手指没有可写入的内容")
     return out
 
 
 def _cheat_apply(n, lines, main, heap):
-    """按当前内存算出每条写入，先存原值再写；中途失败会把已写的回滚。"""
+    """按当前内存算出每条写入，先存原值再写；中途失败会把已写的回滚。
+
+    返回 (saved, writes)：saved 是去重后的原值（同一地址只存第一次读到的），
+    writes 给调用方判断是不是代码补丁。
+    """
     writes = cheat_writes(lines, n.read, main, heap)
     saved = []
+    seen = set()
     for addr, size, _v in writes:
+        if addr in seen:
+            continue
+        seen.add(addr)
         old, err = n.read(addr, size)
         if err or len(old or b"") < size:
             raise ValueError("写之前读不到 0x%X，已停下" % addr)
@@ -3114,13 +3168,13 @@ def _cheat_apply(n, lines, main, heap):
             n.write(addr, pack(value, size))
             done += 1
     except Exception:
-        for addr, raw in reversed(saved[:done]):
+        for addr, raw in reversed(saved):        # 把所有碰过的地址都还原（重复地址无害）
             try:
                 n.write(addr, raw)
             except Exception:            # noqa: BLE001
                 pass
         raise
-    return saved
+    return saved, writes
 
 
 def _cheat_restore(n, saved):
@@ -3132,7 +3186,10 @@ def _cheat_restore(n, saved):
 def cheat_block(name, lines):
     """一条金手指的文本块（Atmosphere 的 [名称] + 代码行）。"""
     name = " ".join(str(name).split()).replace("[", "(").replace("]", ")")
-    return "[%s]\n%s\n" % (name or "cheat", "\n".join(lines))
+    # 旧数据里可能多存了一行 [标题]：这里剔掉，否则导出会变成两个块
+    body = [l for l in lines
+            if not (l.strip().startswith("[") and l.strip().endswith("]"))]
+    return "[%s]\n%s\n" % (name or "cheat", "\n".join(body))
 
 
 def parse_cheat_file(text):
@@ -3164,7 +3221,7 @@ def read_scan_file(path):
                 line = line.strip()
                 if line.startswith("# scan"):
                     cur = {"stamp": "", "target": 0, "depth": 0, "range": 0,
-                           "last": 0, "num": 0, "main": 0, "chains": []}
+                           "used": 0, "last": 0, "num": 0, "main": 0, "chains": []}
                     parts = line[6:].strip().split()
                     if len(parts) >= 2:
                         cur["stamp"] = parts[0] + " " + parts[1]
@@ -3173,7 +3230,7 @@ def read_scan_file(path):
                         if not v:
                             continue
                         try:
-                            cur[k] = int(v, 16 if k in ("target", "range", "last", "main") else 10)
+                            cur[k] = int(v, 16 if k in ("target", "range", "used", "last", "main") else 10)
                         except ValueError:
                             pass
                     scans.append(cur)
@@ -3192,10 +3249,10 @@ def write_scan_file(path, scans):
     """把历史扫描写回 ptr/<tid>.txt（和 ptr_save_scan 的格式一致）。"""
     with open(path, "w", encoding="utf-8") as fp:
         for s in scans:
-            fp.write("# scan %s target=%X depth=%d range=%X last=%X num=%d main=%X count=%d\n"
+            fp.write("# scan %s target=%X depth=%d range=%X last=%X num=%d main=%X count=%d used=%X\n"
                      % (s.get("stamp") or "", s.get("target", 0), s.get("depth", 0),
                         s.get("range", 0), s.get("last", 0), s.get("num", 0),
-                        s.get("main", 0), len(s.get("chains") or [])))
+                        s.get("main", 0), len(s.get("chains") or []), s.get("used", 0)))
             for base, offs in (s.get("chains") or []):
                 fp.write(chain_text(base, offs) + "\n")
             fp.write("\n")
@@ -3243,6 +3300,20 @@ def place_at(win, x, y):
         dy = win.winfo_rooty() - y
         if 0 <= dx <= 40 and 0 <= dy <= 80 and (dx or dy):
             win.geometry("+%d+%d" % (x - dx, y - dy))
+
+
+class _StatusBar(ttk.Label):
+    """状态栏：换 text 时自动把字色还给主题默认，只有显式给 foreground 才保留颜色。
+
+    这样「已连接」能用页签色，而下一句普通消息不会跟着一直是粉色。
+    """
+
+    def config(self, cnf=None, **kw):
+        if "text" in kw and "foreground" not in kw:
+            kw["foreground"] = ""        # 空 = 交给主题（ttk 的默认字色）
+        return super(_StatusBar, self).config(cnf, **kw)
+
+    configure = config
 
 
 class _MsgBox(object):
@@ -3806,12 +3877,12 @@ class HookPlan(object):
         return words, code
 
     def cheat_text(self, name, words):
-        lines = ["[%s]" % name,
-                 hook_cheat_words(self.rva, self.word),        # 关掉时恢复的原指令
+        """钩子的金手指代码行（**不带** [名称] 那一行：Cheats 条目的标题单独存）"""
+        lines = [hook_cheat_words(self.rva, self.word),        # 关掉时恢复的原指令
                  hook_cheat_words(self.rva, self.branch)]      # 入口：b cave
         for i, w in enumerate(words):
             lines.append(hook_cheat_words(self.cave_rva + 4 * i, w))
-        if sum(len(l.split()) for l in lines[1:]) > 256:
+        if sum(len(l.split()) for l in lines) > 256:
             raise NxError("金手指超过 256 个字，cave 太长了")
         return "\n".join(lines)
 
@@ -4047,8 +4118,7 @@ class PatchDialog(object):
     def to_cheat(self):
         if not self.check():
             return
-        text = "\n".join(["[%s]" % (self.name.get().strip() or "patch"),
-                          hook_cheat_words(self.rva, self.old),
+        text = "\n".join([hook_cheat_words(self.rva, self.old),
                           hook_cheat_words(self.rva, self.words)])
         app = self.app
         app.cheats.append({"name": self.name.get().strip() or "patch",
@@ -4148,6 +4218,8 @@ class App(object):
         self._watch_busy = False
         self._watch_pending = False
         self._last_auto_watch = 0.0
+        self._watch_lock_job = None
+        self._watch_lock_busy = False
         self._page = None
         self._region_rows = []
         self._picked = None
@@ -4243,12 +4315,18 @@ class App(object):
 
         ttk.Button(bar2, text="进制换算", width=8,
                    command=self.unit_tool).pack(side="left", padx=(10, 0))
+        b_heap = ttk.Button(bar2, text="计算heap+", width=9,
+                            command=self.heap_expr)
+        b_heap.pack(side="left", padx=(6, 0))
+        Tip(b_heap, "选中地址 - heap 头 = heap+偏移；两个地址都能改")
 
         self._tab_bg = ttk.Style(self.root).lookup("TFrame", "background") or "#f0f0f0"
         self.tabbar = tk.Frame(self.root, bg=self._tab_bg)
         self.tabbar.pack(fill="x", padx=8, pady=(2, 0))
         self.pages = ttk.Frame(self.root)
         self.pages.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+        # 不让页签内容撑高：Code / Cheats 页比窗口高时，会把下面的状态栏和进度条挤没
+        self.pages.pack_propagate(False)
         self.nb = TabHost(self.pages)
         self.t_search = ttk.Frame(self.pages, padding=8)
         self.t_mem = ttk.Frame(self.pages, padding=8)
@@ -4270,7 +4348,7 @@ class App(object):
 
         sb = ttk.Frame(self.root)
         sb.pack(fill="x")
-        self.status = ttk.Label(sb, text="就绪", anchor="w", padding=(10, 2))
+        self.status = _StatusBar(sb, text="就绪", anchor="w", padding=(10, 2))
         self.status.pack(side="left", fill="x", expand=True)
         # 连接信息放最底行右侧：一整行宽度，不会再被顶栏的按钮挤掉
         self.info = ttk.Label(sb, text="未连接", foreground="#6b7684",
@@ -4448,6 +4526,7 @@ class App(object):
         self.hit_menu.add_command(label="修改数值…", command=self.edit_value)
         self.hit_menu.add_command(label="跳转到内存页", command=self.open_hit)
         self.hit_menu.add_command(label="复制地址", command=self.copy_hit_addr)
+        self.hit_menu.add_command(label="计算 heap+ 表达式", command=self.heap_from_hit)
         self.hit_menu.add_command(label="寻找指针", command=self.ptr_from_hit)
         self.hit_menu.add_command(label="添加到监视列表", command=self.hit_to_watch)
         self.hit_menu.add_command(label="制作金手指…", command=self.hit_to_cheat)
@@ -4508,6 +4587,8 @@ class App(object):
         self.watch_menu = tk.Menu(self.root, tearoff=0)
         self.watch_menu.add_command(label="跳转到内存查看", command=self.watch_jump)
         self.watch_menu.add_command(label="复制地址", command=self.watch_copy)
+        self.watch_menu.add_command(label="计算 heap+ 表达式（当前地址）",
+                                    command=self.heap_from_watch)
         self.watch_menu.add_command(label="寻找指针", command=self.ptr_from_watch)
         self.watch_menu.add_command(label="修改数值…", command=self.watch_edit_dialog)
         self.watch_menu.add_command(label="制作金手指…", command=self.watch_to_cheat)
@@ -4544,7 +4625,7 @@ class App(object):
         self.x_addr.pack(side="left", padx=(3, 8))
         Tip(self.x_addr, "要盯着看的地址（十六进制）；从内存页 / 搜索结果 / 监视列表右键"
                         "「谁读写了这个地址」会自动带过来")
-        ttk.Label(bar, text="宽度").pack(side="left")
+        ttk.Label(bar, text="字节").pack(side="left")
         self.x_size = ttk.Combobox(bar, values=("1", "2", "4", "8"), width=3,
                                    state="readonly")
         self.x_size.set("4")
@@ -4553,13 +4634,13 @@ class App(object):
         ttk.Label(bar, text="访问类型").pack(side="left")
         self.x_kind = ttk.Combobox(bar, values=("写", "读", "读写"), width=5,
                                    state="readonly")
-        self.x_kind.set("写")
+        self.x_kind.set("读写")
         self.x_kind.pack(side="left", padx=(3, 10))
         Tip(self.x_kind, "写 = 谁改了这个值；读 = 谁读了它；读写 = 两边都要")
         self.b_xstart = ttk.Button(bar, text="开始监视", width=8, command=self.xwatch_start)
         self.b_xstart.pack(side="left")
-        Tip(self.b_xstart, "开始监控。每次命中会把游戏停一下、记下指令和寄存器；\n"
-                          "命中的是热点地址时游戏会明显变卡（Breeze 也一样），所以满 1000 次自动停")
+        Tip(self.b_xstart, "开始监控后一直跑，直到你点「停止」；\n"
+                          "每次命中会把游戏停一下、记下指令和寄存器。热点地址会明显变卡，但不会自动停")
         self.b_xstop = ttk.Button(bar, text="停止", width=6, command=self.xwatch_stop,
                                   state="disabled")
         self.b_xstop.pack(side="left", padx=4)
@@ -4629,10 +4710,10 @@ class App(object):
             self.status.config(text="地址填十六进制，例：21C93FA0BC 或 M+1D4038")
             return
         size = int(self.x_size.get() or 4)
-        kind = {"写": "w", "读": "r", "读写": "rw"}.get(self.x_kind.get(), "w")
+        kind = {"写": "w", "读": "r", "读写": "rw"}.get(self.x_kind.get(), "rw")
         self.xwatch_clear()
         try:
-            self.n.watch_start(addr, size, kind, 1000)
+            self.n.watch_start(addr, size, kind, 0)      # 0 = 不限次数，一直监到手动停
         except NxError as e:
             self.status.config(text="× " + str(e).splitlines()[0])
             return
@@ -4826,6 +4907,129 @@ class App(object):
             return int(s, 16)
         except ValueError:
             return 0
+
+    # ---- 计算 heap+ 表达式（选中地址 - heap 头 = heap+偏移）
+    def heap_first(self):
+        """heap 区第一个地址：后端给了就用它，否则取堆段里最小的那个。"""
+        h = getattr(self.n, "heap_addr", 0) if self.n else 0
+        if h:
+            return h
+        hs = [r.addr for r in (self.regions or [])
+              if r.type == 0x05 and r.readable]
+        return min(hs) if hs else 0
+
+    def heap_expr(self, addr=None):
+        """「计算 heap+ 表达式」窗口：两个地址都能改，结果可复制。"""
+        win = tk.Toplevel(self.root)
+        win.title("计算 heap+ 表达式")
+        self._dialog(win, "win_heapexpr", "470x250")
+        win.lift()
+        f = ttk.Frame(win, padding=12)
+        f.pack(fill="both", expand=True)
+        f.columnconfigure(1, weight=1)
+
+        def parse(box, name):
+            s = box.get().strip().replace("0x", "").replace("0X", "")
+            if not s:
+                return None
+            try:
+                return int(s, 16)
+            except ValueError:
+                raise ValueError("「%s」要填十六进制数字" % name)
+
+        ttk.Label(f, text="heap 头部地址").grid(row=0, column=0, sticky="w", pady=4)
+        e_base = ttk.Entry(f, width=22)
+        e_base.grid(row=0, column=1, sticky="we", padx=(8, 0), pady=4)
+        hb = self.heap_first()
+        if hb:
+            e_base.insert(0, "%X" % hb)
+
+        ttk.Label(f, text="选中地址").grid(row=1, column=0, sticky="w", pady=4)
+        e_addr = ttk.Entry(f, width=22)
+        e_addr.grid(row=1, column=1, sticky="we", padx=(8, 0), pady=4)
+        a0 = addr or self.sel or self.cur or 0
+        if a0:
+            e_addr.insert(0, "%X" % a0)
+
+        ttk.Label(f, text="结果").grid(row=2, column=0, sticky="w", pady=(12, 4))
+        e_res = ttk.Entry(f, width=24, state="readonly")
+        e_res.grid(row=2, column=1, sticky="we", padx=(8, 0), pady=(12, 4))
+        tip = ttk.Label(f, text="", foreground="#6b7684", wraplength=400,
+                        justify="left")
+        tip.grid(row=3, column=0, columnspan=2, sticky="w")
+
+        def _set(txt, note):
+            e_res.config(state="normal")
+            e_res.delete(0, "end")
+            e_res.insert(0, txt)
+            e_res.config(state="readonly")
+            tip.config(text=note)
+
+        def calc():
+            try:
+                base = parse(e_base, "heap 头部地址")
+                ad = parse(e_addr, "选中地址")
+            except ValueError as e:
+                _set("", str(e))
+                return ""
+            if base is None or ad is None:
+                _set("", "两个地址都要填")
+                return ""
+            if ad < base:
+                _set("", "选中地址比 heap 头小：%X < %X" % (ad, base))
+                return ""
+            off = ad - base
+            txt = "heap+%X" % off
+            _set(txt, "偏移 %d（0x%X）" % (off, off))
+            return txt
+
+        def do_copy():
+            txt = calc() or e_res.get().strip()
+            if not txt:
+                return
+            self.copy_text(txt)
+            tip.config(text="已复制 " + txt)
+
+        row = ttk.Frame(f)
+        row.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(row, text="计算", width=7, command=calc).pack(side="left")
+        ttk.Button(row, text="复制", width=7, command=do_copy).pack(side="left", padx=6)
+        ttk.Button(row, text="关闭", width=7, command=win.destroy).pack(side="left")
+
+        for box in (e_base, e_addr):
+            box.bind("<KeyRelease>", lambda e: calc())
+            box.bind("<Return>", lambda e: calc())
+        calc()
+        e_addr.focus_set()
+        e_addr.select_range(0, "end")
+
+    def heap_from_hit(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        self.heap_expr(self._addr_of(self.tree.item(sel[0], "values")[0]))
+
+    def heap_from_mem(self):
+        a = self.sel or self.cur or 0
+        if not a:
+            self.status.config(text="先在十六进制区选中一个字节")
+            return
+        self.heap_expr(a)
+
+    def heap_from_watch(self):
+        it = self._watch_sel()
+        if not it:
+            return
+        a = it.get("addr") or 0
+        if not a:
+            try:
+                a = self._watch_addr(it) or 0
+            except Exception:                    # noqa: BLE001
+                a = 0
+        if not a:
+            self.status.config(text="这一行还没解析出地址，先刷新一下")
+            return
+        self.heap_expr(a)
 
     def xwatch_current(self):
         sel = self.x_tree.selection()
@@ -6205,10 +6409,8 @@ class App(object):
                    command=self.cheat_clear).pack(side="left", padx=4)
         self.c_count = ttk.Label(row, text="共 0 条")
         self.c_count.pack(side="left", padx=12)
-        self.c_bid = ttk.Label(row, text="BID -", foreground="#6b7684", cursor="hand2")
+        self.c_bid = ttk.Label(row, text="BID -", foreground="#6b7684")
         self.c_bid.pack(side="left", padx=8)
-        self.c_bid.bind("<Button-1>", lambda e: self._copy_bid())
-        Tip(self.c_bid, "连上游戏后自动从 main 模块里读 build-id（点一下复制）；\n导出金手指时默认就用它当文件名，放到 cheats/<BID>.txt")
 
         body = ttk.Frame(f)
         body.pack(fill="both", expand=True, pady=(6, 0))
@@ -6342,6 +6544,19 @@ class App(object):
         threading.Thread(target=job, daemon=True).start()
         self._cheat_hold_job = self.root.after(CHEAT_HOLD_MS, self._cheat_hold_tick)
 
+    def _is_code_addr(self, addr):
+        """这个地址在不在代码段（ASM 钩子 / 补丁的目标）。"""
+        fn = getattr(self.n, "_in_code", None)
+        if callable(fn):
+            try:
+                return bool(fn(addr, 4))
+            except (TypeError, AttributeError):
+                pass
+        for r in (self.regions or []):
+            if (r.perm & 4) and r.addr <= addr < r.end:
+                return True
+        return False
+
     def cheat_toggle(self, i):
         c = self.cheats[i]
         if not self.n:
@@ -6370,14 +6585,21 @@ class App(object):
                                     getattr(self.n, "main_addr", 0),
                                     getattr(self.n, "heap_addr", 0))
 
-            def done(saved):
+            def done(r):
+                saved, writes = r
                 c["on"] = True
                 c["saved"] = saved
                 self.cheat_render()
-                self._cheat_hold_start()
-                self.status.config(
-                    text="已锁定 %s（%d 处写入，每 %.1f 秒重写一次），取消勾选还原"
-                         % (c["name"], len(saved), CHEAT_HOLD_MS / 1000.0))
+                if writes and all(self._is_code_addr(a) for a, _s, _v in writes):
+                    # ASM 钩子 / 代码补丁：写一次就够，每 300 ms 重写只会让游戏抖
+                    self.status.config(
+                        text="已启用 %s（代码补丁，%d 处写入；取消勾选还原原字节）"
+                             % (c["name"], len(saved)))
+                else:
+                    self._cheat_hold_start()
+                    self.status.config(
+                        text="已锁定 %s（%d 处写入，每 %.1f 秒重写一次），取消勾选还原"
+                             % (c["name"], len(saved), CHEAT_HOLD_MS / 1000.0))
             self.run(job, done, "应用 %s…" % c["name"],
                      on_error=lambda m: messagebox.showerror("应用", m))
 
@@ -6388,8 +6610,11 @@ class App(object):
             return
         self.cheat_sel = i
         c = self.cheats[i]
+        # 旧数据里可能多存了一行 [标题]：显示时剔掉，只留条目自己的那个
+        body = [l for l in c["lines"]
+                if not (l.strip().startswith("[") and l.strip().endswith("]"))]
         self.cheat_text.delete("1.0", "end")
-        self.cheat_text.insert("1.0", "[%s]\n%s" % (c["name"], "\n".join(c["lines"])))
+        self.cheat_text.insert("1.0", "[%s]\n%s" % (c["name"], "\n".join(body)))
         self.cheat_tree.see(str(i))
 
     @staticmethod
@@ -6541,7 +6766,7 @@ class App(object):
         if not self.n or getattr(self, "_bid_busy", False):
             return
         self._bid_busy = True
-        self.run(self.find_bid, self._bid_scan_done, "读取 build-id…",
+        self.run(self.find_bid, self._bid_scan_done, None,
                  on_error=lambda m: self._bid_scan_done(""))
 
     def _bid_scan_done(self, bid):
@@ -6560,17 +6785,6 @@ class App(object):
         except tk.TclError:
             return False
 
-    def _copy_bid(self):
-        if not self.bid:
-            if self.n:
-                self.status.config(text="读取 build-id…")
-                self._bid_scan()
-            else:
-                self.status.config(text="先连接游戏，才能读 BID")
-            return
-        self.copy_text(self.bid)
-        self.status.config(text="已复制 BID：" + self.bid)
-
     def _bid_done(self, bid):
         # Atmosphere 的文件名只用 build-id 的**前 8 字节**（= 16 位十六进制），
         # note 里那 20 字节的后 4 字节不进文件名。
@@ -6579,10 +6793,6 @@ class App(object):
         label = getattr(self, "c_bid", None)
         if label is not None:
             label.config(text=("BID " + self.bid) if self.bid else "BID -")
-        if self.bid:
-            self.status.config(text="✓ 已连接；BID %s（导出金手指时用它当文件名）" % self.bid)
-        else:
-            self.status.config(text="✓ 已连接；没找到 build-id（游戏重启过的话重新连接一次）")
 
     def addr_expr(self, addr):
         """绝对地址 → main+偏移 / heap+偏移；不在模块里返回 None。"""
@@ -6759,8 +6969,7 @@ class App(object):
                     return
             else:
                 self._bid_busy = True
-                self.status.config(text="读取 build-id…")
-                self.run(self.find_bid, self._export_after_bid, "读取 build-id…",
+                self.run(self.find_bid, self._export_after_bid, None,
                          on_error=lambda m: self._export_after_bid(""))
                 return
         self._export_dialog()
@@ -7111,9 +7320,10 @@ class App(object):
     def ptr_save_scan(self, chains, p, rng, last, main):
         if not chains:
             return
-        head = "# scan %s target=%X depth=%d range=%X last=%X num=%d main=%X count=%d\n" % (
-            time.strftime("%Y-%m-%d %H:%M:%S"), p["target"], p["depth"], rng, last,
-            0, main, len(chains))
+        # range 存用户填的值（载入时原样填回去），used 存实际搜到的范围（自动放大后可能不同）
+        head = ("# scan %s target=%X depth=%d range=%X last=%X num=%d main=%X count=%d used=%X\n"
+                % (time.strftime("%Y-%m-%d %H:%M:%S"), p["target"], p["depth"],
+                   p.get("range", rng), last, p.get("num", 0), main, len(chains), rng))
         try:
             with open(self._ptr_file(), "a", encoding="utf-8") as fp:
                 fp.write(head)
@@ -7219,12 +7429,13 @@ class App(object):
         ttk.Button(bar, text="关闭", width=7, command=win.destroy).pack(side="right")
         wrap = ttk.Frame(win, padding=(6, 0, 6, 6))
         wrap.pack(fill="both", expand=True)
-        tree = ttk.Treeview(wrap, columns=("time", "target", "depth", "num", "range", "last", "count"),
+        tree = ttk.Treeview(wrap, columns=("time", "target", "depth", "num", "range", "used",
+                                          "last", "count"),
                             show="headings", style="Grid.Treeview", selectmode="extended")
-        for c, txt, w in (("time", "时间", 150), ("target", "目标地址", 110),
-                          ("depth", "层数", 55), ("num", "候选", 55),
-                          ("range", "范围", 75), ("last", "末跳", 65),
-                          ("count", "指针数", 55)):
+        for c, txt, w in (("time", "时间", 145), ("target", "目标地址", 105),
+                          ("depth", "层数", 50), ("num", "候选", 50),
+                          ("range", "范围", 70), ("used", "实搜", 70),
+                          ("last", "末跳", 65), ("count", "指针数", 55)):
             tree.heading(c, text=txt)
             tree.column(c, width=w, anchor="center")
         attach_scroll(wrap, tree)
@@ -7233,6 +7444,7 @@ class App(object):
             tree.insert("", "end", iid=str(i),
                         values=(s["stamp"], "%X" % s["target"], s["depth"], s["num"],
                                 "%X" % s["range"],
+                                ("%X" % s["used"]) if s.get("used") and s["used"] != s["range"] else "",
                                 ("%X" % s["last"]) if s.get("last") else "",
                                 len(s["chains"])))
 
@@ -8215,6 +8427,7 @@ class App(object):
 
     def watch_clear(self):
         self.watch = []
+        self._watch_lock_sync()
         self.watch_render()
 
     def _watch_sel(self):
@@ -8238,11 +8451,14 @@ class App(object):
             return
         if col in ("#0",):
             it["lock"] = not it.get("lock")
-            if it["lock"] and it.get("raw"):
-                it["defval"] = it["raw"]
-            self.watch_render()
-            self.status.config(text="%s：%s" % (it["expr"],
-                                               "锁定（不再刷新）" if it["lock"] else "解除锁定"))
+            if it["lock"]:
+                if it.get("raw"):
+                    it["defval"] = it["raw"]
+                self._watch_lock_now(it)      # 勾上就立刻写一次，不用等「自动刷新」
+            else:
+                self.watch_render()
+                self._watch_lock_sync()       # 一条都不锁了就停常驻循环
+                self.status.config(text="%s：解除锁定" % it["expr"])
         elif col == "#1":                    # 刷新 / 暂停
             it["refresh"] = not it.get("refresh", True)
             self.watch_render()
@@ -8468,18 +8684,11 @@ class App(object):
             res = []
             for it in items:
                 size = TYPES.get(it["type"], 4)
-                if it.get("fixed") and it.get("addr"):
-                    a = it["addr"]          # 地址列被手动改过：直接用这个地址，不看表达式
-                else:
-                    expr = it["expr"].strip()
-                    try:
-                        if all(c in "0123456789abcdefABCDEFxX" for c in expr):
-                            a = int(expr, 16)
-                        else:
-                            a = self.eval_pointer(expr)
-                    except Exception as e:                 # noqa: BLE001
-                        res.append((it, None, None, str(e)[:40]))
-                        continue
+                try:
+                    a = self._watch_addr(it)
+                except Exception as e:                 # noqa: BLE001
+                    res.append((it, None, None, str(e)[:40]))
+                    continue
                 if it.get("lock"):
                     if not it.get("defval") and it.get("defval_text"):
                         try:
@@ -8509,7 +8718,10 @@ class App(object):
             self._watch_busy = False
             for it, a, d, err in res:
                 it["addr"], it["raw"], it["err"] = a, d, err
+                if it.get("lock") and not it.get("defval") and d:
+                    it["defval"] = d      # 锁定但还没值：把刚读到的当前值当锁定值
             self.watch_render()
+            self._watch_lock_sync()
             self.status.config(text="监视列表已刷新（%d 项）" % len(res))
             if self._watch_pending:
                 self._watch_pending = False
@@ -8523,6 +8735,125 @@ class App(object):
 
         self._watch_busy = True
         self.run(job, done, "刷新监视列表…", on_error=fail)
+
+    # ---- 锁定：勾上就写，之后常驻重写（不依赖「自动刷新」）
+    def _watch_addr(self, it):
+        """表达式 / 固定地址 → 当前绝对地址；失败抛异常。"""
+        if it.get("fixed") and it.get("addr"):
+            return it["addr"]          # 地址列被手动改过：直接用这个地址，不看表达式
+        expr = it["expr"].strip()
+        if all(c in "0123456789abcdefABCDEFxX" for c in expr):
+            return int(expr, 16)
+        return self.eval_pointer(expr)
+
+    def _watch_lock_stop(self):
+        job = self._watch_lock_job
+        self._watch_lock_job = None
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except (tk.TclError, ValueError):
+                pass
+
+    def _watch_lock_sync(self):
+        """有锁定行就让常驻循环跑着，一条都没锁就停。"""
+        if self.n and any(it.get("lock") for it in self.watch):
+            if not self._watch_lock_job:
+                self._watch_lock_job = self.root.after(WATCH_HOLD_MS,
+                                                       self._watch_lock_tick)
+        else:
+            self._watch_lock_stop()
+
+    def _watch_hold_value(self, it):
+        """锁定行要写回去的值：defval > 导入的 defval_text > 当前读到的原值。"""
+        data = it.get("defval")
+        if data:
+            return data
+        txt = it.get("defval_text")
+        if txt:
+            try:
+                v, sz, isf = self._watch_parse(it, txt)
+                return pack_val(v, sz, isf)
+            except ValueError:
+                pass
+        return it.get("raw")
+
+    def _watch_lock_now(self, it):
+        """刚勾上锁定：解析地址并立刻写一次（之后交给常驻循环）。"""
+        if not self.n:
+            it["lock"] = False
+            self.watch_render()
+            self.status.config(text="先连接 Switch，锁定才有地方写")
+            return
+        size = TYPES.get(it["type"], 4)
+
+        def job():
+            a = self._watch_addr(it)
+            data = self._watch_hold_value(it)
+            if not data:
+                d = self.n.read(a, size, strict=True)[0]
+                if not d or len(d) != size:
+                    raise NxError("读不到当前值")
+                data = d
+            self.n.write(a, data)
+            return a, data
+
+        def done(r):
+            a, data = r
+            it["addr"], it["raw"], it["defval"] = a, data, data
+            self.watch_render()
+            self.status.config(text="已锁定 %s（每 %.1f 秒保持一次，再点取消）"
+                                    % (it["expr"], WATCH_HOLD_MS / 1000.0))
+            self._watch_lock_sync()
+
+        def fail(msg):
+            it["lock"] = False
+            self.watch_render()
+            self.status.config(text="× 锁定失败：" + str(msg).splitlines()[0])
+
+        try:
+            self.watch_tree.selection_set(str(self.watch.index(it)))
+        except (ValueError, tk.TclError):
+            pass
+        self.run(job, done, "锁定 %s…" % it["expr"], on_error=fail)
+
+    def _watch_lock_tick(self):
+        """只重写锁定行（不读其它行），所以不需要开「自动刷新」。"""
+        self._watch_lock_job = None
+        if not self.n:
+            return
+        acts = [it for it in self.watch if it.get("lock")]
+        if not acts:
+            return                        # 没有锁定行了：循环自然结束
+        if self._watch_lock_busy:         # 上一拍还没写完就跳一拍，不堆线程
+            self._watch_lock_job = self.root.after(WATCH_HOLD_MS,
+                                                  self._watch_lock_tick)
+            return
+        self._watch_lock_busy = True
+        n = self.n
+
+        def job():
+            try:
+                for it in acts:
+                    if not it.get("lock"):
+                        continue
+                    data = self._watch_hold_value(it)
+                    try:
+                        a = self._watch_addr(it)
+                        if not data:
+                            size = TYPES.get(it["type"], 4)
+                            data = n.read(a, size, strict=True)[0]
+                            if not data or len(data) != size:
+                                continue
+                        n.write(a, data)
+                    except (NxError, OSError, ValueError):
+                        continue
+                    it["addr"], it["raw"], it["defval"] = a, data, data
+            finally:
+                self._watch_lock_busy = False
+
+        threading.Thread(target=job, daemon=True).start()
+        self._watch_lock_job = self.root.after(WATCH_HOLD_MS, self._watch_lock_tick)
 
     def _watch_parse(self, it, txt):
         size = TYPES.get(it["type"], 4)
@@ -8633,6 +8964,7 @@ class App(object):
         if not it:
             return
         self.watch.remove(it)
+        self._watch_lock_sync()
         self.watch_render()
 
     def _auto_watch(self, ms):
@@ -8763,6 +9095,7 @@ class App(object):
         self.hexbox.tag_configure("hexsel", background=SEL_BG, foreground="#ffffff")
         self.hexbox.tag_configure("edit", background="#7a4a00", foreground="#ffd479")
         self.hexbox.tag_configure("chg", background="#12572a", foreground="#a6f3b0")
+        self.hexbox.tag_configure("bad", foreground="#5b6470")      # 这一页没映射
         self._anchor = None
         self._cur = None
         self._edit_buf = ""
@@ -8780,6 +9113,7 @@ class App(object):
         self.hexbox.bind("<<Paste>>", self.paste_hex)
         self.mem_menu = tk.Menu(self.root, tearoff=0)
         self.mem_menu.add_command(label="复制地址", command=self.copy_sel_addr)
+        self.mem_menu.add_command(label="计算 heap+ 表达式", command=self.heap_from_mem)
         self.mem_menu.add_separator()
         self.mem_menu.add_command(label="寻找指针", command=self.ptr_from_mem)
         self.mem_menu.add_command(label="添加到监视列表", command=self.mem_to_watch)
@@ -8850,20 +9184,43 @@ class App(object):
         self.run(job, done, "写 %d 字节 @0x%X …" % (len(data), addr))
 
     def _global_copy(self, ev=None):
-        """兜底：焦点不在 hexbox 时 Ctrl+C 也能复制选区。
-        但如果焦点在输入框（用户可能正在复制自己填的地址/值），就不捣乱。"""
-        w = self.root.focus_get()
-        if w is not None:
+        """Ctrl+C 一律写系统剪贴板：Tk 自己的剪贴板在进程退出后就没了。
+
+        返回值 "break" 是为了拦住 Tk 默认复制——它会把真数据换成「延迟渲染」，
+        一关客户端剪贴板就变空。
+        """
+        w = getattr(ev, "widget", None) if ev is not None else None
+        if w is None:
+            w = self.root.focus_get()
+        if w is None:
+            return None
+        if w is getattr(self, "hexbox", None):
+            return self.copy_hex(ev)          # 内存页：按字节复制
+        if isinstance(w, tk.Text):
             try:
-                if w.winfo_toplevel() is not self.root:
-                    return None      # 焦点在弹窗里，交给弹窗自己处理
+                txt = w.get("sel.first", "sel.last")
             except tk.TclError:
-                pass
-        if isinstance(w, (tk.Entry, tk.Text, ttk.Entry, ttk.Combobox)):
+                return None
+            if txt:
+                self.copy_text(txt)
+                self.status.config(text="已复制 %d 个字符" % len(txt))
+                return "break"
+            return None
+        if isinstance(w, (tk.Entry, ttk.Entry, ttk.Combobox)):
+            try:
+                if not w.selection_present():
+                    return None
+                txt = w.selection_get()
+            except (tk.TclError, AttributeError):
+                return None
+            if txt:
+                self.copy_text(txt)
+                self.status.config(text="已复制 %d 个字符" % len(txt))
+                return "break"
             return None
         if not self._sel_chars():
             return None
-        return self.copy_hex()
+        return self.copy_hex(ev)
 
     # ---- 选区块：按「字节」抓，只落在 HEX 列里，不碰左边地址和右边 ASCII
     def _idx(self, ev):
@@ -9077,6 +9434,7 @@ class App(object):
         self.copy_text(txt)
         self.status.config(text="已复制 %d 字节（%s）"
                               % (len(raw) // 2, "ASCII" if fmt == "ascii" else "HEX"))
+        return "break"        # 拦住 Tk 默认的「延迟渲染」复制，否则一关客户端剪贴板就空
         return "break"
 
     def copy_sel_addr(self):
@@ -9301,17 +9659,13 @@ class App(object):
             self.ptr_ix = None       # 游戏重启了，旧索引作废，下次搜索自动重抓
             self.ptr_info_set("索引已过期（游戏重启，地址变了），下次搜索会自动重抓")
             self.ptr_level_lbl.config(text="")
-        self.status.config(text="✓ 已连接（%s），枚举到 %d 段映射"
-                                % (kind or "模拟器", len(regs))
-                                if emu else "✓ 已成功连接上 Switch，并已附加到游戏")
+        self.status.config(text="已连接", foreground=TAB_PINK)
         self._mem_reset()      # 不自动读 main，等用户自己跳转
         if self.watch:
             self.watch_refresh()   # 连接前就加过的监视项，连上后自动补读
-        bid = getattr(self.n, "bid", "")      # 后端能直接给就不用扫
+        bid = getattr(self.n, "bid", "")      # 后端能直接给就不用扫；没有就等用到时（Cheats 页/导出）再读
         if bid:
             self._bid_done(bid)
-        else:
-            self.root.after(120, self._bid_scan)
         self._refresh_tab_state()      # Watch 页签：模拟器才能点
         self._memmap_btn_state()       # 刷新按钮：只有模拟器可点
         if emu:
@@ -9346,6 +9700,7 @@ class App(object):
         self.n = None
         self.bid = ""
         self._cheat_hold_stop()
+        self._watch_lock_stop()
         was_on = sum(1 for c in self.cheats if c.get("on"))
         for c in self.cheats:
             c["on"] = False
@@ -9375,6 +9730,16 @@ class App(object):
                 pass
             save_conf(self.conf)
         finally:
+            try:
+                self.status.config(text="正在断开：拆观察点 / 断点…")
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+            try:
+                self._cheat_hold_stop()      # 关窗前先停定时写内存
+                self._watch_lock_stop()
+            except (AttributeError, tk.TclError):
+                pass
             try:
                 if self.n:
                     for a in list(getattr(self, "c_breaks", ())):
@@ -9493,13 +9858,11 @@ class App(object):
                                         perm_name(r.perm)))
 
     def _typed(self, ev=None):
-        """手改了起/止就把它当成新的 Range，之后切走再切回不会丢。"""
-        if self._emu:
-            return
+        """手改了起/止就把它记成新的 Range，之后切走再切回不会丢。"""
         try:
             lo = int(self.lo.get().strip(), 16)
             hi = int(self.hi.get().strip(), 16)
-        except ValueError:
+        except (ValueError, tk.TclError):
             return
         if hi > lo:
             self._picked = (lo, hi)
@@ -9519,10 +9882,13 @@ class App(object):
         self.region_menu.tk_popup(ev.x_root, ev.y_root)
 
     def _apply_range(self, lo, hi):
-        if self._locked or self._emu:
-            if self._emu:
-                self.status.config(text="模拟器上固定搜「全部可读写」，不用选范围")
-            return
+        """把起/止填进「自定义范围」；返回是不是真的改了（没改就说明原因）。"""
+        if self._locked:
+            self.status.config(text="首次搜索后范围已锁定，点「重置」才能改")
+            return False
+        if not lo or not hi or hi <= lo:
+            self.status.config(text="起止无效：止址要比起址大")
+            return False
         self.scope.set(SC_RANGE)
         self._picked = (lo, hi)
         self.lo.delete(0, "end")
@@ -9530,6 +9896,7 @@ class App(object):
         self.hi.delete(0, "end")
         self.hi.insert(0, "0x%X" % hi)
         self.show_range()
+        return True
 
     def region_to_mem(self):
         r = self._ctx_region
@@ -9538,39 +9905,52 @@ class App(object):
         self.nb.select(self.t_mem)
         self.goto_addr(r.addr, keep_text=False)
 
+    def _check_region(self, r):
+        """右键映射条的公共判断：有没有选中、这一段能不能当搜索范围。"""
+        if not r:
+            self.status.config(text="先右键点中一行映射")
+            return False
+        if not getattr(r, "readable", False):
+            self.status.config(text="这一段不可读，不能当搜索范围")
+            return False
+        if not getattr(r, "size", 0):
+            self.status.config(text="这一段长度是 0，不能当搜索范围")
+            return False
+        return True
+
     def region_set_range(self):
         r = self._ctx_region
-        if not r:
+        if not self._check_region(r):
             return
-        self._apply_range(r.addr, r.end)
-        self.status.config(text="搜索范围 = 0x%X - 0x%X（%s）"
-                              % (r.addr, r.end, mb(r.size)))
+        if self._apply_range(r.addr, r.end):
+            self.status.config(text="搜索范围 = 0x%X - 0x%X（%s）"
+                                  % (r.addr, r.end, mb(r.size)))
 
     def region_set_lo(self):
         r = self._ctx_region
-        if not r:
+        if not self._check_region(r):
             return
         try:
             hi = int(self.hi.get().strip(), 16)
-        except ValueError:
+        except (ValueError, tk.TclError):
+            hi = 0
+        if hi <= r.addr:          # 当前终点在这一段起点左边（或没填）：改成这一整段
             hi = r.end
-        if hi <= r.addr:
-            hi = r.end
-        self._apply_range(r.addr, hi)
-        self.status.config(text="起点 = 0x%X（%s）" % (r.addr, type_name(r.type)))
+        if self._apply_range(r.addr, hi):
+            self.status.config(text="起点 = 0x%X（%s）" % (r.addr, type_name(r.type)))
 
     def region_set_hi(self):
         r = self._ctx_region
-        if not r:
+        if not self._check_region(r):
             return
         try:
             lo = int(self.lo.get().strip(), 16)
-        except ValueError:
+        except (ValueError, tk.TclError):
+            lo = 0
+        if r.end <= lo:           # 当前起点在这一段终点右边（或没填）：改成这一整段
             lo = r.addr
-        if r.end <= lo:
-            lo = r.addr
-        self._apply_range(lo, r.end)
-        self.status.config(text="终点 = 0x%X（%s）" % (r.end, type_name(r.type)))
+        if self._apply_range(lo, r.end):
+            self.status.config(text="终点 = 0x%X（%s）" % (r.end, type_name(r.type)))
 
     def pick_region(self, ev=None):
         """点左侧映射表的某一行：切到 Range，并把起/止填成这一段的开头和结尾。"""
@@ -9579,19 +9959,13 @@ class App(object):
         sel = self.meminfo.selection()
         if not sel:
             return
-        if self._emu:          # 模拟器上不选范围，点一行只当是看看
-            return
         try:
             r = self._region_rows[int(sel[0])]
         except (IndexError, ValueError):
             return
-        self.scope.set(SC_RANGE)
-        self._picked = (r.addr, r.end)
-        self.lo.delete(0, "end")
-        self.lo.insert(0, "0x%X" % r.addr)
-        self.hi.delete(0, "end")
-        self.hi.insert(0, "0x%X" % r.end)
-        self.show_range()
+        if self._emu:          # 模拟器上单击只当是看看，不改范围（要改用右键菜单）
+            return
+        self._apply_range(r.addr, r.end)
 
     def popup_hit(self, ev):
         iid = self.tree.identify_row(ev.y)
@@ -10540,6 +10914,84 @@ class App(object):
                  lambda rc: self.status.config(text="已继续" if not rc else "继续失败"),
                  "继续…")
 
+    def _page_overlap(self, addr, n):
+        """这一段和已知可读映射有没有交集：没有就不用一遍遍细分去试。"""
+        regs = self.regions or []
+        if not regs:
+            return True          # 没有映射表：只能硬试
+        for r in regs:
+            if r.readable and r.addr < addr + n and addr < r.end:
+                return True
+        return False
+
+    def _read_fill(self, addr, n, buf, off):
+        """整段读不到就对半拆（最小到 0x100）：能读的那部分照样留下。
+
+        映射的止地址很少刚好是 4 KB 对齐的：最后一页只有头半截可读时，
+        整页判失败就把这半截也丢了。
+        """
+        d, err = b"", 1
+        try:
+            d, err = self.n.read(addr, n)
+        except (NxError, OSError):
+            pass
+        d = d or b""
+        if not err and len(d) >= n:
+            buf[off:off + n] = d[:n]
+            return
+        if n > 0x100:
+            h = n // 2
+            self._read_fill(addr, h, buf, off)
+            self._read_fill(addr + h, n - h, buf, off + h)
+            return
+        if d:
+            buf[off:off + len(d)] = d[:n]
+
+    def _read_pages(self, addr, n):
+        """按 4 KB 页尽量读：读不到的页补 0 并记下来，返回 (data, [坏页起址…])。
+
+        整块读会把「前面一页没映射」放大成「整块都读不到」：
+        内存页是从 addr-0x1000 开始读的，堆起点这种地址就正好踩在这个坑上。
+        """
+        buf, bad, off = bytearray(n), [], 0
+        while off < n:
+            m = min(0x1000, n - off)
+            a = addr + off
+            d, err = b"", 1
+            try:
+                d, err = self.n.read(a, m)
+            except (NxError, OSError):
+                pass
+            d = d or b""
+            if not err and len(d) >= m:
+                buf[off:off + m] = d[:m]
+            else:
+                bad.append(a)
+                if self._page_overlap(a, m):      # 可能只是这一页没对齐，细分试试
+                    self._read_fill(a, m, buf, off)
+            off += m
+        return bytes(buf), bad
+
+    def _near_text(self, addr):
+        """读不到时给个具体原因：在映射里，还是夹在两个映射中间。"""
+        regs = sorted((r for r in (self.regions or []) if r.readable),
+                      key=lambda r: r.addr)
+        if not regs:
+            return "映射表是空的：点左栏「刷新」重新枚举一次再试"
+        for r in regs:
+            if r.addr <= addr < r.end:
+                return ("0x%X 在映射里（%s 0x%X-0x%X），但这一块读不出来"
+                        % (addr, type_name(r.type), r.addr, r.end))
+        before = [r for r in regs if r.end <= addr]
+        after = [r for r in regs if r.addr > addr]
+        bits = []
+        if before:
+            bits.append("上一个可读段到 0x%X 结束" % before[-1].end)
+        if after:
+            bits.append("下一个可读段从 0x%X 开始" % after[0].addr)
+        return ("0x%X 不在任何可读映射里（%s）"
+                % (addr, "；".join(bits) or "附近没有可读段"))
+
     def goto_addr(self, addr, keep_text=False, note=None, keep_sel=None):
         if not self.n:
             return
@@ -10551,9 +11003,11 @@ class App(object):
         self._edit_addr = None
         start = max(0, addr - 0x1000)
 
-        def done(data):
-            if not data:
-                fail("读不到 0x%X（可以试试相邻地址）" % addr)
+        def done(r):
+            data, bad = r
+            pages = (len(data) + 0xFFF) // 0x1000 if data else 0
+            if not data or len(bad) >= pages:
+                fail(self._near_text(addr))
                 return
             if not keep_text:            # 表达式就留着，下次回车可以重新解析
                 self.addr.delete(0, "end")
@@ -10563,10 +11017,19 @@ class App(object):
                 b.config(state="normal")
             self._page = None
             self.render_page(start, data, center=True)
+            if bad:                      # 没映射的页淡灰，不挡着旁边的真实数据
+                self.hexbox.config(state="normal")
+                for a in bad:
+                    ln = (a - start) // 16 + 1
+                    self.hexbox.tag_add("bad", "%d.0" % ln, "%d.0" % (ln + 0x100))
+                self.hexbox.config(state="disabled")
             if keep_sel:
                 self._restore_sel(keep_sel)
             if note:
                 self.status.config(text=note)
+            elif bad:
+                self.status.config(text="0x%X：%d 页没映射（淡灰），其余已显示"
+                                        % (addr, len(bad)))
 
         def fail(msg):
             self.hexbox.config(state="normal")
@@ -10575,8 +11038,7 @@ class App(object):
             self.hexbox.config(state="disabled")
 
         def job():
-            data, err = self.n.read(start, 0x2000)
-            return data
+            return self._read_pages(start, 0x2000)
 
         self.run(job, done, "读 0x%X …" % addr, on_error=fail)
 
@@ -10716,6 +11178,7 @@ class App(object):
         body.tag_configure("hl", background=SEL_BG, foreground="#ffffff")
         body.tag_configure("edit", background="#7a4a00", foreground="#ffd479")
         body.tag_configure("chg", background="#12572a", foreground="#a6f3b0")   # 和主内存页同一个绿
+        body.tag_configure("bad", foreground="#5b6470")                            # 这一页没映射
 
         def flash_apply():
             """把变了的那几个字节标绿，到时自动消失（和主内存页一致）。"""
@@ -10791,17 +11254,25 @@ class App(object):
             st["addr"] = addr
 
             def job():
-                data, err = self.n.read(addr, 0x2000)
-                return data
+                return self._read_pages(addr, 0x2000)
 
-            def done(data):
+            def done(r):
+                data, bad = r
                 st["busy"] = False
                 if not win.winfo_exists():
                     return
-                if data:
-                    render(data, center)
-                else:
-                    sel_lbl.config(text="0x%X 读不到" % addr)
+                pages = (len(data) + 0xFFF) // 0x1000 if data else 0
+                if not data or len(bad) >= pages:
+                    sel_lbl.config(text=self._near_text(st["top"]))
+                    return
+                render(data, center)
+                if bad:
+                    body.config(state="normal")
+                    for a in bad:
+                        ln = (a - addr) // 16 + 1
+                        body.tag_add("bad", "%d.0" % ln, "%d.0" % (ln + 0x100))
+                    body.config(state="disabled")
+                    sel_lbl.config(text="0x%X：%d 页没映射（淡灰）" % (st["top"], len(bad)))
 
             self.run(job, done, None)
 
@@ -10947,6 +11418,8 @@ class App(object):
 
         menu = tk.Menu(win, tearoff=0)
         menu.add_command(label="复制地址", command=copy_addr)
+        menu.add_command(label="计算 heap+ 表达式", command=lambda: self.heap_expr(
+            st["sel_a"] if st["sel_a"] is not None else st["addr"]))
         menu.add_command(label="添加到监视列表", command=menu_watch)
         menu.add_command(label="制作金手指…", command=menu_cheat)
         menu.add_command(label="谁读写了这个地址",
