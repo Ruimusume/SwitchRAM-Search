@@ -67,7 +67,7 @@ def disasm_one(raw, addr=0):
     return raw[:4].hex().upper()
 
 APP_NAME = "Switch RAM Search (Noexes / Emu)"
-APP_VER = "1.2.2"
+APP_VER = "1.3.0"
 CHEAT_HOLD_MS = 300     # 勾选后每隔这么久重写一次（锁值）
 WATCH_HOLD_MS = 300     # 监视列表锁定行：每隔这么久重写一次（不依赖「自动刷新」）
 try:
@@ -4235,13 +4235,7 @@ class App(object):
         self._prog_t = 0.0
         self._prog_start = 0.0
         root.title("%s v%s - by露易娘" % (APP_NAME, APP_VER))
-        _icon = resource_path(os.path.join("img", "app.ico"))   # 窗口 / 任务栏 / 弹窗都用 img\app.ico
-        if os.path.exists(_icon):
-            try:
-                root.iconbitmap(_icon)                  # 当前主窗口
-                root.iconbitmap(default=_icon)          # 之后弹出的 Toplevel
-            except tk.TclError:
-                pass
+        self._set_window_icon(root)
         self.conf = load_conf()
         geo = self.conf.get("geometry")
         if not geo:                        # 第一次运行：没有配置就摆在屏幕中间
@@ -4261,6 +4255,35 @@ class App(object):
         root.after(250, self.flash_tick)
         root.update_idletasks()      # 先把布局算完
         root.deiconify()             # 再显示：窗口一出现就是搭好的样子
+
+    def _set_window_icon(self, root):
+        """窗口/任务栏图标：优先 img/app.png（Tk 直接读 PNG），没有再退回 app.ico。"""
+        png = resource_path(os.path.join("img", "app.png"))
+        ico = resource_path(os.path.join("img", "app.ico"))
+        if os.path.exists(png):
+            img = None
+            try:                        # 先缩到 64 再交给 Tk，任务栏才不会糊
+                from PIL import Image, ImageTk
+                img = ImageTk.PhotoImage(
+                    Image.open(png).convert("RGBA").resize((64, 64), Image.LANCZOS))
+            except Exception:           # noqa: BLE001
+                try:
+                    img = tk.PhotoImage(file=png)
+                except tk.TclError:
+                    img = None
+            if img is not None:
+                try:
+                    self._icon_img = img            # 保存引用，不然会被回收
+                    root.iconphoto(True, img)       # True：之后弹出的 Toplevel 也用
+                    return
+                except tk.TclError:
+                    pass
+        if os.path.exists(ico):
+            try:
+                root.iconbitmap(ico)
+                root.iconbitmap(default=ico)
+            except tk.TclError:
+                pass
 
     def _build(self):
         bar = ttk.Frame(self.root, padding=(8, 6))
@@ -6166,12 +6189,18 @@ class App(object):
         for line in body:
             tk.Label(f, text=line, font=("Microsoft YaHei UI", 10), bg=bg,
                      justify="center", anchor="center",
-                     wraplength=760).pack(fill="x", pady=3)
+                     wraplength=580).pack(fill="x", pady=3)
 
         pic = self._about_pic(resource_path(os.path.join("img", "img.png")), 170)
         if pic:
             self._about_img = pic          # 防止被回收
-            tk.Label(f, image=pic, bg=bg, bd=0).place(relx=1.0, x=-28, y=4, anchor="ne")
+            tk.Label(f, image=pic, bg=bg, bd=0).place(relx=1.0, x=-28, y=52, anchor="ne")
+
+        logo = self._about_pic(resource_path(os.path.join("img", "app.png")), 170,
+                               circle=False)
+        if logo:
+            self._about_logo = logo        # 防止被回收
+            tk.Label(f, image=logo, bg=bg, bd=0).place(relx=0.0, x=28, y=52, anchor="nw")
 
         ttk.Separator(f).pack(fill="x", pady=(48, 16))
 
@@ -6193,8 +6222,8 @@ class App(object):
                  bg=bg).pack(side="left")
         link(row2, "露易娘 Ruimusume", "https://github.com/Ruimusume").pack(side="left")
 
-    def _about_pic(self, path, want=170):
-        """读头像并裁成圆形；没装 Pillow 就退回方形缩图。"""
+    def _about_pic(self, path, want=170, circle=True):
+        """读图片：circle=True 裁成圆形（头像），False 只等比缩放（图标）；没装 Pillow 就退回方形缩图。"""
         if not os.path.exists(path):
             return None
         try:
@@ -6210,6 +6239,9 @@ class App(object):
                 img = img.subsample(fac, fac)
             return img
         im = Image.open(path).convert("RGBA")
+        if not circle:
+            im.thumbnail((want, want), Image.LANCZOS)
+            return ImageTk.PhotoImage(im)
         side = min(im.size)
         im = im.crop(((im.width - side) // 2, (im.height - side) // 2,
                       (im.width + side) // 2, (im.height + side) // 2))
