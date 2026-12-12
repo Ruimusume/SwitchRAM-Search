@@ -88,6 +88,7 @@ NxSearch.pyw        主程序（单文件）
 config.json         配置：IP、窗口位置、指针参数（自动生成）
 ptr/<TID>.txt       指针搜索历史，每个游戏一份
 img/app.ico         图标
+img/app.png         关于页图标
 img/img.png         关于页头像
 ```
 
