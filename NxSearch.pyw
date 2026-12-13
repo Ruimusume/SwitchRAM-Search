@@ -67,7 +67,7 @@ def disasm_one(raw, addr=0):
     return raw[:4].hex().upper()
 
 APP_NAME = "Switch RAM Search (Noexes / Emu)"
-APP_VER = "1.3.0"
+APP_VER = "1.4.0"
 CHEAT_HOLD_MS = 300     # 勾选后每隔这么久重写一次（锁值）
 WATCH_HOLD_MS = 300     # 监视列表锁定行：每隔这么久重写一次（不依赖「自动刷新」）
 try:
@@ -127,9 +127,37 @@ CODE_TYPES = {v: k for k, v in TYPE_CODES.items()}
 C_EQ, C_GT, C_LT, C_BTW = "等于", "大于", "小于", "介于"
 C_NE, C_GE, C_LE = "不等于", "大于等于", "小于等于"
 C_SAME, C_DIFF, C_INC, C_DEC = "未改变", "已改变", "增加", "减少"
-CONDS = [C_EQ, C_NE, C_GT, C_GE, C_LT, C_LE, C_BTW,
+C_UNKNOWN = "未知初始值"
+CONDS = [C_EQ, C_NE, C_GT, C_GE, C_LT, C_LE, C_BTW, C_UNKNOWN,
          C_SAME, C_DIFF, C_INC, C_DEC]
 CHANGE_CONDS = (C_SAME, C_DIFF, C_INC, C_DEC)
+
+
+def _cond_ok(cond, v, prev, value):
+    """筛选条件判断（未知初始值的快照模式用）。"""
+    if cond == C_SAME:
+        return prev is not None and v == prev
+    if cond == C_DIFF:
+        return prev is not None and v != prev
+    if cond == C_INC:
+        return prev is not None and v > prev
+    if cond == C_DEC:
+        return prev is not None and v < prev
+    if cond == C_EQ:
+        return v == value
+    if cond == C_NE:
+        return v != value
+    if cond == C_GT:
+        return v > value
+    if cond == C_GE:
+        return v >= value
+    if cond == C_LT:
+        return v < value
+    if cond == C_LE:
+        return v <= value
+    return False
+
+
 MONO = ("Consolas", 9)
 SEL_BG = "#2f5d9e"
 FLASH_SEC = 1.5                  # 变化高亮保留多久
@@ -328,6 +356,679 @@ def save_conf(d):
 
 def mb(n):
     return "%.1f MB" % (n / (1 << 20)) if n >= (1 << 20) else "%d KB" % (n / 1024)
+
+
+def mem_avail():
+    """当前可用内存（物理 / 可提交，取小者），单位字节；拿不到返回 0。"""
+    class _MS(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    st = _MS()
+    st.dwLength = ctypes.sizeof(st)
+    try:
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return 0
+    except Exception:                        # noqa: BLE001
+        return 0
+    return int(min(st.ullAvailPhys, st.ullAvailPageFile))
+
+
+MEM_RESERVE = 0.7        # 最多允许吃掉可用内存的 70%，剩下的留给系统和 Tk
+
+
+def mem_guard(need, what="这次搜索"):
+    """开搜前预估：要的比可用内存多就直接报错，不要等它卡死/撑爆。"""
+    avail = mem_avail()
+    if avail and need > avail * MEM_RESERVE:
+        raise NxError("%s预计要 %s 内存，当前可用只有 %s（已预留给系统 30%%）。\n"
+                      "请缩小范围、换小一点的类型，或先用「未知初始值」再筛。"
+                      % (what, mb(need), mb(avail)))
+
+
+def fmt_n(n):
+    """候选数用人话显示：17.18 亿 / 1718 万 / 1234。"""
+    n = int(n)
+    if n >= 100000000:
+        return _trim("%.2f" % (n / 100000000.0)) + " 亿"
+    if n >= 10000:
+        return _trim("%.1f" % (n / 10000.0)) + " 万"
+    return str(n)
+
+
+def _trim(s):
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+# ---- 未知初始值：快照引擎
+# 值按槽存成一份 typed array，地址不单独存，只存「段起点 + 槽数」，用到再算——
+# 这是 CE 内存占得少的原因：一个槽只占 槽宽 字节，而不是「8 字节地址 + 槽值」。
+# 逐槽比较全部走大整数按位运算（C 速度），不写 Python 循环。
+TC_OF = {1: "B", 2: "H", 4: "I", 8: "Q"}
+_TAB_NZ = bytes([0] + [1] * 255)            # 非零字节 → 1，零 → 0
+_TAB_HI = bytes([0] * 128 + [1] * 128)      # 0x80 → 1，其它 → 0
+_TAB_NZH = bytes([0] + [0x80] * 255)        # 非零字节 → 0x80，零 → 0
+_TAB_Z = bytes([1] + [0] * 255)             # 零字节 → 1，非零 → 0
+_TAB_ZH = bytes([0x80] + [0] * 255)         # 零字节 → 0x80，非零 → 0
+_LANE0 = {w: (b"\x00" * (w - 1)) + b"\x80" for w in (1, 2, 4, 8)}
+
+
+def _xor_bytes(a, b):
+    """等长 bytes 逐字节异或（走大整数）。"""
+    if a == b:
+        return bytes(len(a))
+    return (int.from_bytes(a, "little") ^ int.from_bytes(b, "little")).to_bytes(
+        len(a), "little")
+
+
+def _lanes_ge(A, B, n, w, H, full):
+    """每槽 w 字节（小端、无符号）：返回每槽最高位 = 1 的掩码，表示 A >= B。"""
+    t = ((A | H) - (B & (full ^ H))) & full
+    xe = (A ^ B) & H
+    return (((A & H) & (full ^ B)) | (t & H & (H ^ xe))) & H
+
+
+def _cmp_bits(A, B, n, w, kind, H, full):
+    gab = _lanes_ge(A, B, n, w, H, full)
+    if kind == "ge":
+        return gab
+    gba = _lanes_ge(B, A, n, w, H, full)
+    if kind == "lt":
+        return gba & (gab ^ H)
+    if kind == "gt":
+        return gab & (gba ^ H)
+    return gba                                       # le
+
+
+def _bits_to_mask(M, n, w):
+    """每槽最高位掩码 → 每槽 1 字节的 0/1 掩码。"""
+    return (((M >> (8 * (w - 1))).to_bytes(n * w, "little"))[0::w]).translate(_TAB_HI)
+
+
+def _changed_from_xor(x, size, n):
+    """异或结果 → 每槽 1 字节掩码：1 = 这个槽变了。"""
+    if size == 1:
+        return x.translate(_TAB_NZ)
+    Mi = int.from_bytes(x.translate(_TAB_NZH), "little")
+    acc = Mi
+    sh = 8
+    while sh < size * 8:
+        acc |= Mi << sh
+        sh += 8
+    return _bits_to_mask(acc, n, size)
+
+
+def _equal_from_xor(x, size, n):
+    """异或结果 → 每槽 1 字节掩码：1 = 这个槽一个字节都没变（相等）。
+
+    和 _changed_from_xor 是同一套位运算，只是把「或归约」换成「与归约」，
+    省掉对整块再做一次取反 translate。
+    """
+    if size == 1:
+        return x.translate(_TAB_Z)
+    Mi = int.from_bytes(x.translate(_TAB_ZH), "little")
+    acc = Mi
+    sh = 8
+    while sh < size * 8:
+        acc &= Mi << sh
+        sh += 8
+    return _bits_to_mask(acc, n, size)
+
+
+_CONST_CACHE = {}
+
+
+def _const_int(v, w, n):
+    """把常数按槽宽重复 n 次打包成大整数（同尺寸的块复用）。"""
+    key = (v, w, n)
+    got = _CONST_CACHE.get(key)
+    if got is None:
+        pat = v.to_bytes(w, "little") * n
+        got = (pat, int.from_bytes(pat, "little"))
+        if len(_CONST_CACHE) > 32:
+            _CONST_CACHE.clear()
+        _CONST_CACHE[key] = got
+    return got
+
+
+def snap_mask(oldb, newb, size, cond, value, value2=None):
+    """一块内存每个槽是否保留：返回 (掩码, None) 或 (None, True=全留 / False=全丢)。"""
+    n = len(newb) // size
+    if n <= 0:
+        return (None, False)
+    if cond in (C_SAME, C_DIFF):
+        if oldb == newb:
+            return (None, cond == C_SAME)
+        x = _xor_bytes(oldb, newb)
+        return ((_equal_from_xor(x, size, n), None) if cond == C_SAME
+                else (_changed_from_xor(x, size, n), None))
+    H = int.from_bytes(_LANE0[size] * n, "little")
+    full = (1 << (8 * size * n)) - 1
+    A = int.from_bytes(newb, "little")
+    if cond in (C_INC, C_DEC):
+        O = int.from_bytes(oldb, "little")
+        M = _cmp_bits(A, O, n, size, "gt" if cond == C_INC else "lt", H, full)
+        return (_bits_to_mask(M, n, size), None)
+    lim = 1 << (8 * size)
+    if cond == C_BTW:
+        if value is None or value2 is None:
+            return (None, True)
+        # 值/至 谁大谁小都行，和「首次搜索 / 再次搜索」保持一致
+        lo, hi = (value, value2) if value <= value2 else (value2, value)
+        if hi < 0 or lo >= lim:
+            return (None, False)
+        lo = max(0, lo)
+        hi = min(lim - 1, hi)
+        Ml = _cmp_bits(A, _const_int(lo, size, n)[1], n, size, "ge", H, full)
+        Mh = _cmp_bits(A, _const_int(hi, size, n)[1], n, size, "le", H, full)
+        return (_bits_to_mask(Ml & Mh, n, size), None)
+    if value is None:
+        return (None, True)
+    if value < 0:                                    # 比任何槽都小
+        return (None, cond in (C_GT, C_GE, C_NE))
+    if value >= lim:                                 # 比任何槽都大
+        return (None, cond in (C_LT, C_LE, C_NE))
+    B = _const_int(value, size, n)[1]
+    if cond in (C_EQ, C_NE):
+        x = _xor_bytes(newb, B.to_bytes(len(newb), "little"))
+        if cond == C_EQ:
+            return (_equal_from_xor(x, size, n), None)
+        return (_changed_from_xor(x, size, n), None)
+    kind = {C_GT: "gt", C_GE: "ge", C_LT: "lt", C_LE: "le"}[cond]
+    return (_bits_to_mask(_cmp_bits(A, B, n, size, kind, H, full), n, size), None)
+
+
+class SnapScan:
+    """未知初始值的结果：只存「段起点 + 槽数」和一份值数组，地址按需算出来。
+
+    对上层来说它是只读序列：len / 下标 / 切片 / in / 迭代 都能用；
+    内存 = 「槽数 × 槽宽」（值）+ 「段数 × 24 字节」（段表），
+    而不是给每个槽再存一个 8 字节地址。段表用 array 存，散得很开时也不会吃爆。
+    """
+
+    def __init__(self, bases, counts, size, tc=None, vals=None, fkind=False):
+        self.bases = array("Q", bases)
+        self.counts = array("Q", counts)
+        self.size = size
+        self.tc = tc or TC_OF.get(size, "Q")
+        self.vals = vals
+        self.fkind = fkind
+        self.total = sum(self.counts)
+        self.nbytes = self.total * size
+        self._starts = None
+
+    def _cum(self):
+        """每段的起始序号（惰性算，只存一份 array）。"""
+        if self._starts is None:
+            st = array("Q")
+            acc = 0
+            for c in self.counts:
+                st.append(acc)
+                acc += c
+            self._starts = st
+        return self._starts
+
+    def __len__(self):
+        return self.total
+
+    def __bool__(self):
+        return self.total > 0
+
+    def _seg_of(self, i):
+        k = bisect.bisect_right(self._cum(), i) - 1
+        if k < 0 or k >= len(self.bases):
+            raise IndexError(i)
+        return k
+
+    def addr(self, i):
+        if i < 0:
+            i += self.total
+        if not 0 <= i < self.total:
+            raise IndexError(i)
+        k = self._seg_of(i)
+        return self.bases[k] + (i - self._cum()[k]) * self.size
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            lo, hi, _st = i.indices(self.total)
+            out = array("Q")
+            idx = lo
+            starts = self._cum()
+            while idx < hi:
+                k = bisect.bisect_right(starts, idx) - 1
+                base = self.bases[k]
+                off = idx - starts[k]
+                n = min(self.counts[k] - off, hi - idx)
+                st = base + off * self.size
+                out.extend(array("Q", range(st, st + n * self.size, self.size)))
+                idx += n
+            return out
+        return self.addr(i)
+
+    def __iter__(self):
+        for k in range(len(self.bases)):
+            base = self.bases[k]
+            for a in range(base, base + self.counts[k] * self.size, self.size):
+                yield a
+
+    def index(self, a):
+        k = bisect.bisect_right(self.bases, a) - 1
+        if k < 0:
+            return -1
+        base = self.bases[k]
+        d = a - base
+        if d < 0 or d % self.size or d // self.size >= self.counts[k]:
+            return -1
+        return self._cum()[k] + d // self.size
+
+    def __contains__(self, a):
+        return self.index(a) >= 0
+
+    def without(self, a):
+        """去掉一个地址，返回新的快照（原对象不动，撤销历史还指着它）。"""
+        i = self.index(a)
+        if i < 0:
+            return self
+        k0 = self._seg_of(i)
+        bases, counts = [], []
+        for k in range(len(self.bases)):
+            base, cnt = self.bases[k], self.counts[k]
+            if k != k0:
+                bases.append(base)
+                counts.append(cnt)
+                continue
+            j = (a - base) // self.size
+            if j:
+                bases.append(base)
+                counts.append(j)
+            if j + 1 < cnt:
+                bases.append(base + (j + 1) * self.size)
+                counts.append(cnt - j - 1)
+        vals = None
+        if self.vals is not None:
+            vals = self.vals[:i * self.size] + self.vals[(i + 1) * self.size:]
+        return SnapScan(bases, counts, self.size, self.tc, vals, self.fkind)
+
+
+# ====================================================================== 位图结果
+BIT_DENSE = 20000000        # 命中超过这个数就从「地址数组」切到位图（数组最大约 240 MB）
+POP8 = bytes(bin(i).count("1") for i in range(256))
+
+
+class BitHits:
+    """稠密结果：只记「哪些槽中了」，地址 = 段起点 + 序号 × 步长。
+
+    对上层是只读序列（len / 下标 / 切片 / in / 迭代），
+    内存 = 槽数 ÷ 8 字节，和命中多少条无关，一个地址都不存。
+    """
+
+    __slots__ = ("segs", "bases", "step", "starts", "bits", "total",
+                 "_n", "_rank", "extra")
+
+    def __init__(self, segs, step, bits=None, n=None, extra=None):
+        self.segs = [(int(a), int(c)) for a, c in segs if c > 0]
+        self.bases = array("Q", [a for a, _c in self.segs])
+        st = array("Q")
+        acc = 0
+        for _a, c in self.segs:
+            st.append(acc)
+            acc += c
+        self.starts = st
+        self.step = int(step) or 1
+        self.total = acc
+        self.bits = bytearray((acc + 7) // 8) if bits is None else bits
+        self._n = n
+        self._rank = None
+        self.extra = array("Q") if extra is None else extra
+
+    # ---- 基本信息 --------------------------------------------------
+    def count(self):
+        if self._n is None:
+            self._n = (self._rank_arr()[-1] if self.total else 0) + len(self.extra)
+        return self._n
+
+    def __len__(self):
+        return self.count()
+
+    def __bool__(self):
+        return self.count() > 0
+
+    def __repr__(self):
+        return "<BitHits %d/%d>" % (self.count(), self.total)
+
+    def nbytes(self):
+        return len(self.bits) + 16 * len(self.segs)
+
+    # ---- 槽 ↔ 地址 --------------------------------------------------
+    def slot_of(self, a):
+        """地址 → 全局槽序号；不在槽网格上返回 -1。"""
+        k = bisect.bisect_right(self.bases, a) - 1
+        if k < 0:
+            return -1
+        base, cnt = self.segs[k]
+        d = a - base
+        if d < 0 or d % self.step:
+            return -1
+        s = d // self.step
+        return -1 if s >= cnt else self.starts[k] + s
+
+    def addr_of_slot(self, slot):
+        k = bisect.bisect_right(self.starts, slot) - 1
+        if k < 0:
+            k = 0
+        base, _cnt = self.segs[k]
+        return base + (slot - self.starts[k]) * self.step
+
+    # ---- 置位 -------------------------------------------------------
+    def set_slot_range(self, s0, n):
+        """[s0, s0+n) 个槽全部置 1：整字节填充走 C 级切片，很快。"""
+        if n <= 0 or s0 < 0:
+            return
+        e = min(s0 + n, self.total)
+        n = e - s0
+        if n <= 0:
+            return
+        j0, j1 = s0 >> 3, (e - 1) >> 3
+        b = self.bits
+        if j0 == j1:
+            b[j0] |= ((1 << n) - 1) << (s0 & 7)
+            return
+        b[j0] |= (0xFF << (s0 & 7)) & 0xFF
+        if j1 - j0 > 1:
+            b[j0 + 1:j1] = b"\xff" * (j1 - j0 - 1)
+        b[j1] |= (1 << (((e - 1) & 7) + 1)) - 1
+
+    def set_addr_run(self, addr, n):
+        """从地址 addr 起连续 n 个槽置 1；不在网格上的单独记进 extra。"""
+        if n <= 0:
+            return
+        s = self.slot_of(addr)
+        if s < 0 or s + n > self.total:
+            for i in range(n):
+                self.extra.append(addr + i * self.step)
+            return
+        self.set_slot_range(s, n)
+
+    # ---- 统计 / 定位 ------------------------------------------------
+    def _rank_arr(self):
+        """每 512 字节（4096 槽）累计一次，翻页用。"""
+        if self._rank is None:
+            r = array("Q")
+            acc = 0
+            b = self.bits
+            for i in range(0, len(b), 512):
+                r.append(acc)
+                acc += int.from_bytes(b[i:i + 512], "little").bit_count()
+            r.append(acc)
+            self._rank = r
+        return self._rank
+
+    def _before(self, slot):
+        """第 slot 个槽前面有多少个命中。"""
+        j = slot >> 12                    # 512 字节 = 4096 槽
+        r = self._rank_arr()
+        acc = r[j] if j < len(r) else r[-1]
+        lo, hi = (j << 12) >> 3, slot >> 3
+        if hi > lo:
+            acc += int.from_bytes(self.bits[lo:hi], "little").bit_count()
+        rest = slot & 7
+        if rest and hi < len(self.bits):
+            acc += POP8[self.bits[hi] & ((1 << rest) - 1)]
+        return acc
+
+    def _kth_slot(self, i):
+        """第 i 个命中所在的槽序号。"""
+        r = self._rank_arr()
+        j = max(0, bisect.bisect_right(r, i) - 1)
+        rest = i - r[j]
+        b = self.bits
+        pos = j << 9
+        end = min(len(b), pos + 512)
+        while pos < end:
+            v = b[pos]
+            if v:
+                c = POP8[v]
+                if rest >= c:
+                    rest -= c
+                else:
+                    o = 0
+                    while o < 8:
+                        if (v >> o) & 1:
+                            if rest == 0:
+                                return (pos << 3) + o
+                            rest -= 1
+                        o += 1
+            pos += 1
+        raise IndexError(i)
+
+    def addr(self, i):
+        nx = self.count()
+        if i < 0:
+            i += nx
+        if not 0 <= i < nx:
+            raise IndexError(i)
+        main_n = nx - len(self.extra)
+        if i >= main_n:
+            return self.extra[i - main_n]
+        return self.addr_of_slot(self._kth_slot(i))
+
+    def index(self, a):
+        s = self.slot_of(a)
+        if 0 <= s < self.total and (self.bits[s >> 3] >> (s & 7)) & 1:
+            return self._before(s)
+        if self.extra:
+            try:
+                return self.count() - len(self.extra) + self.extra.index(a)
+            except ValueError:
+                pass
+        return -1
+
+    def __contains__(self, a):
+        return self.index(a) >= 0
+
+    def addrs(self, start, n):
+        """从第 start 个命中起取 n 个地址。"""
+        out = array("Q")
+        if n <= 0 or start < 0:
+            return out
+        nx = self.count()
+        if start >= nx:
+            return out
+        main_n = nx - len(self.extra)
+        if start < main_n:
+            slot = self._kth_slot(start)
+            b = self.bits
+            pos, o = slot >> 3, slot & 7
+            while pos < len(b) and len(out) < n:
+                v = b[pos]
+                while o < 8 and len(out) < n:
+                    if (v >> o) & 1:
+                        s = (pos << 3) + o
+                        if s < self.total:
+                            out.append(self.addr_of_slot(s))
+                    o += 1
+                pos += 1
+                o = 0
+        if len(out) < n and main_n <= nx:
+            k = max(0, start - main_n)
+            out.extend(self.extra[k:k + (n - len(out))])
+        return out
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            lo, hi, _st = i.indices(self.count())
+            return self.addrs(lo, hi - lo)
+        return self.addr(i)
+
+    def __iter__(self):
+        nx = self.count()
+        i = 0
+        while i < nx:
+            for a in self.addrs(i, 65536):
+                yield a
+            i += 65536
+
+    def to_array(self):
+        """展开成地址数组（只在结果已经不多时用）。"""
+        out = array("Q")
+        b = self.bits
+        for k, (base, cnt) in enumerate(self.segs):
+            s0 = self.starts[k]
+            lo = s0 >> 3
+            hi = min(len(b), (s0 + cnt + 7) >> 3)
+            for j in range(lo, hi, 512):
+                e = min(hi, j + 512)
+                x = int.from_bytes(b[j:e], "little")
+                if not x:
+                    continue
+                while x:
+                    lsb = x & -x
+                    slot = (j << 3) + lsb.bit_length() - 1
+                    if s0 <= slot < s0 + cnt:
+                        out.append(base + (slot - s0) * self.step)
+                    x ^= lsb
+        out.extend(self.extra)
+        return out
+
+    # ---- 修改：都返回新对象，撤销历史还指着旧对象 --------------------
+    def without(self, a):
+        i = self.index(a)
+        if i < 0:
+            return self
+        n = self.count() - 1
+        s = self.slot_of(a)
+        if s < 0:
+            ex = array("Q", self.extra)
+            try:
+                ex.remove(a)
+            except ValueError:
+                pass
+            return BitHits(self.segs, self.step, self.bits, n, ex)
+        bits = bytearray(self.bits)
+        bits[s >> 3] &= 0xFF ^ (1 << (s & 7))
+        return BitHits(self.segs, self.step, bits, n, self.extra)
+
+    def and_in_place(self, other):
+        """把交集直接写回自己（不再多分配一份位图），返回命中数；布局不对返回 -1。"""
+        if not isinstance(other, BitHits) or other.segs != self.segs \
+                or other.step != self.step:
+            return -1
+        a, b = self.bits, other.bits
+        n = len(a)
+        total = 0
+        step = 8 << 20
+        for i in range(0, n, step):
+            k = min(step, n - i)
+            x = (int.from_bytes(a[i:i + k], "little")
+                 & int.from_bytes(b[i:i + k], "little"))
+            a[i:i + k] = x.to_bytes(k, "little")
+            total += x.bit_count()
+        ex = array("Q")
+        if other.extra:
+            o = other.extra
+            ex = array("Q", [a0 for a0 in self.extra if a0 in o])
+        self.extra = ex
+        self._n = total + len(ex)
+        self._rank = None
+        return self._n
+
+
+
+
+def scan_runs(data, addr, size, step, cond, value, value2, fkind, needle, emit):
+    """把一块内存里命中的槽区间逐个交给 emit(相对槽起点, 槽数)。
+
+    槽 j 对应地址 addr + j × step，只有 (addr + i) % step == 0 的位置算槽。
+    首次搜索和「再次筛选」共用这一份判定，两边结果永远一致。
+    """
+    n = len(data)
+    if n < size:
+        return
+    if cond == C_EQ:
+        if needle is None:
+            needle = pack_val(value, size, fkind)
+        run0 = last = -1
+        i = data.find(needle)
+        while i >= 0:
+            if (addr + i) % step == 0:
+                if run0 >= 0 and i == last + step:
+                    last = i
+                else:
+                    if run0 >= 0:
+                        emit(run0 // step, (last - run0) // step + 1)
+                    run0 = last = i
+            i = data.find(needle, i + 1)
+        if run0 >= 0:
+            emit(run0 // step, (last - run0) // step + 1)
+        return
+    if (not fkind and step == size and addr % size == 0
+            and cond in (C_NE, C_GT, C_GE, C_LT, C_LE, C_BTW)):
+        # 整块比较：1 字节走 translate、2 字节拆高低字节、4/8 字节拆字节平面
+        k = (n // size) * size
+        off = 0
+        while off < k:
+            m = min(8 << 20, k - off)
+            piece = data[off:off + m]
+            if size == 1:
+                mask, flag = mask1(piece, cond, value, value2), None
+                np_ = len(piece)
+            elif size == 2:
+                mask, flag = mask2(piece, cond, value, value2), None
+                np_ = len(piece) // 2
+            elif size in (4, 8):
+                mask, flag = mask_n(piece, size, cond, value, value2), None
+                np_ = len(piece) // size
+            else:
+                mask, flag = snap_mask(b"", piece, size, cond, value, value2)
+                np_ = len(piece) // size
+            base = off // size
+            if mask is None:
+                if flag:
+                    emit(base, np_)
+            else:
+                pos = 0
+                while True:
+                    s = mask.find(b"\x01", pos)
+                    if s < 0:
+                        break
+                    e = mask.find(b"\x00", s)
+                    if e < 0:
+                        e = np_
+                    emit(base + s, e - s)
+                    pos = e
+            off += m
+        return
+    lo, hi = (min(value, value2), max(value, value2)) if cond == C_BTW else (value, value)
+    run0 = last = -1
+    for i in range(0, n - size + 1, step):
+        v = unpack_val(data[i:i + size], size, fkind)
+        if ((cond == C_BTW and lo <= v <= hi)
+                or (cond == C_GT and v > value)
+                or (cond == C_GE and v >= value)
+                or (cond == C_LT and v < value)
+                or (cond == C_LE and v <= value)
+                or (cond == C_NE and v != value)):
+            if run0 >= 0 and i == last + step:
+                last = i
+            else:
+                if run0 >= 0:
+                    emit(run0 // step, (last - run0) // step + 1)
+                run0 = last = i
+    if run0 >= 0:
+        emit(run0 // step, (last - run0) // step + 1)
+
+
+def block_runs(data, addr, size, step, cond, value, value2, fkind, needle=None):
+    """scan_runs 的列表版（探针、以及命中不多时用；上亿条别用它，会占内存）。"""
+    out = []
+    scan_runs(data, addr, size, step, cond, value, value2, fkind, needle,
+              lambda s, n: out.append((s, n)))
+    return out
 
 
 def pack(v, size):
@@ -2097,7 +2798,6 @@ class FastNx(GdbNx):
                   "ryujinx.exe", "sudachi.exe", "suyu.exe")
     CHUNK = 0x2000000            # 搜索时一块 32 MB
     WORKERS = min(4, os.cpu_count() or 2)   # 再多也不会更快，但会让 Tk 主线程饿死
-    MAX_HITS = 300000            # 候选上限（再多 UI 也翻不完）
 
     def __init__(self, host="127.0.0.1", port=GdbNx.GDB_PORT, timeout=8.0):
         GdbNx.__init__(self, host, port, timeout)
@@ -2193,6 +2893,23 @@ class FastNx(GdbNx):
         # 只拷 n 字节：buf.raw 会把整个缓冲（最小 4 MB）复制一遍，
         # 读 4 字节也拷 4 MB——再次筛选 2 万个地址就是 80 GB 的拷贝。
         return ctypes.string_at(ctypes.addressof(buf), n)
+
+    def _rpm_into(self, addr, n, buf, off=0):
+        """直接读进 buf[off:off+n]，不再先 string_at 拷一份（快照 6.9 GB 就少拷 6.9 GB）。
+
+        成功返回 True；读不到 / 参数不合法返回 False，调用方自己二分。
+        """
+        if not self.hproc or n <= 0 or addr < 0 or addr + n > self.guest_size:
+            return False
+        try:
+            arr = (ctypes.c_char * n).from_buffer(buf, off)
+        except (TypeError, ValueError):
+            return False
+        got = ctypes.c_size_t()
+        ok = k32.ReadProcessMemory(self.hproc, ctypes.c_void_p(self.host_base + addr),
+                                   arr, n, ctypes.byref(got))
+        del arr
+        return bool(ok) and got.value == n
 
     def _read_range(self, addr, n):
         """先整块 RPM；失败就二分——已提交的部分照样快读，只有真读不到的 64 KB 块才走 GDB。
@@ -2351,14 +3068,17 @@ class FastNx(GdbNx):
         return bytes(out), 0
 
     def _fill_rpm(self, addr, n, out, off):
-        """RPM 往 out 里填；不可读的页留 0（指针值不会是 0，不影响结果）。"""
-        d = self._rpm(addr, n)
-        if d is not None:
-            out[off:off + n] = d
+        """RPM 往 out[off:] 里填；读不到的页留 0。
+
+        切点按页对齐：不然「只是碰到洞」的那一块会把前面的合法字节一起丢。
+        """
+        if self._rpm_into(addr, n, out, off):
             return True
-        if n <= 0x10000:
+        if n <= 0x1000:
             return False
-        half = n // 2
+        half = (n // 2) & ~0xFFF
+        if half < 0x1000:
+            half = 0x1000
         a = self._fill_rpm(addr, half, out, off)
         b = self._fill_rpm(addr + half, n - half, out, off + half)
         return a or b
@@ -2424,7 +3144,7 @@ class FastNx(GdbNx):
             lo, hi = max(0, lo), min(top, hi)
             if hi < lo:
                 self.last_search_note = "范围为空"
-                return [], {}
+                return array("Q"), bytearray()
             rx, span = self._range_re(size, lo, hi)
         elif cond in (C_BTW, C_GT, C_GE, C_LT, C_LE):
             raise NxError("模拟器直读下浮点只支持「等于」（其他条件请先等于再「再次筛选」）")
@@ -2446,15 +3166,15 @@ class FastNx(GdbNx):
             skip_zero = False
         else:                                  # 介于
             skip_zero = min(value, value2) > 0
-        hits, vals = [], {}
+        hits, raw = array("Q"), bytearray()
         done = 0
         t0 = time.time()
+        cap = int(mem_avail() * MEM_RESERVE)    # 0 = 拿不到内存信息，不限制
         needle = pack_val(value, size, fkind)
         if self.WORKERS > 1 and self.hproc and total > (128 << 20):
             return self._search_threads(windows, size, step, cond, value, value2,
                                         fkind, needle, rx, span, skip_zero,
                                         stop, progress)
-        cap = False
         for a, b in windows:
             addr = a
             while addr < b:
@@ -2464,26 +3184,23 @@ class FastNx(GdbNx):
                 for ra, rb in self._readable_runs(addr, n):
                     if stop and stop():
                         break
-                    ln = rb - ra
-                    if self._scan_run(ra, ln, size, step, cond, value, value2,
-                                      fkind, needle, rx, span, skip_zero, hits, vals):
-                        cap = True
-                        break
-                    done += ln
+                    self._scan_run(ra, rb - ra, size, step, cond, value, value2,
+                                   fkind, needle, rx, span, skip_zero, hits, raw)
+                    done += rb - ra
+                    if cap and len(hits) * (8 + size) > cap:
+                        raise NxError(
+                            "候选太多（%s 条，约 %s），已接近可用内存（%s）上限。\n"
+                            "请缩小范围，或用「未知初始值」再筛。"
+                            % (fmt_n(len(hits)), mb(len(hits) * (8 + size)), mb(cap)))
                     if progress:
                         progress(done, max(total, 1), len(hits))
-                if cap:
-                    break
                 addr += n
-            if cap or (stop and stop()):
+            if stop and stop():
                 break
         sec = time.time() - t0
         note = "扫了 %.0f MB，%.1f 秒" % (done / 1048576.0, sec)
-        if cap:
-            self.last_search_note = "已达 %d 条上限，请再筛一次（%s）" % (self.MAX_HITS, note)
-        else:
-            self.last_search_note = note + ("（这个条件没法预筛）" if slow else "")
-        return hits, vals
+        self.last_search_note = note + ("（这个条件没法预筛）" if slow else "")
+        return hits, raw
 
     def _search_threads(self, windows, size, step, cond, value, value2, fkind,
                         needle, rx, span, skip_zero, stop, progress):
@@ -2504,28 +3221,36 @@ class FastNx(GdbNx):
         total = sum(load)
         state = {"lock": threading.Lock(), "done": 0, "hits": 0}
         results = [None] * self.WORKERS
+        errors = [None] * self.WORKERS          # 子线程里的异常要传回主线程，不能静默吞掉
         t0 = time.time()
+        cap = int(mem_avail() * MEM_RESERVE)    # 0 = 拿不到内存信息，不限制
 
         def worker(idx):
-            hits, vals = [], {}
-            for ra, rb in buckets[idx]:
-                if stop and stop():
-                    break
-                if state["hits"] >= self.MAX_HITS:
-                    break
-                ln = rb - ra
-                before = len(hits)
-                self._scan_run(ra, ln, size, step, cond, value, value2,
-                               fkind, needle, rx, span, skip_zero, hits, vals)
-                with state["lock"]:
-                    state["hits"] += len(hits) - before
-                with state["lock"]:
-                    state["done"] += ln
-                    d, hh = state["done"], state["hits"]
-                time.sleep(0)      # 让出 GIL：不然 Tk 主线程几十秒拿不到锁（未响应）
-                if progress:
-                    progress(d, total, hh)
-            results[idx] = (hits, vals)
+            try:
+                hits, raw = array("Q"), bytearray()
+                for ra, rb in buckets[idx]:
+                    if stop and stop():
+                        break
+                    ln = rb - ra
+                    before = len(hits)
+                    self._scan_run(ra, ln, size, step, cond, value, value2,
+                                   fkind, needle, rx, span, skip_zero, hits, raw)
+                    with state["lock"]:
+                        state["hits"] += len(hits) - before
+                    with state["lock"]:
+                        state["done"] += ln
+                        d, hh = state["done"], state["hits"]
+                    if cap and hh * (8 + size) > cap:
+                        raise NxError(
+                            "候选太多（%s 条，约 %s），已接近可用内存（%s）上限。\n"
+                            "请缩小范围，或用「未知初始值」再筛。"
+                            % (fmt_n(hh), mb(hh * (8 + size)), mb(cap)))
+                    time.sleep(0)      # 让出 GIL：不然 Tk 主线程几十秒拿不到锁（未响应）
+                    if progress:
+                        progress(d, total, hh)
+                results[idx] = (hits, raw)
+            except BaseException as e:          # noqa: BLE001
+                errors[idx] = e
 
         ths = [threading.Thread(target=worker, args=(i,), daemon=True)
                for i in range(self.WORKERS)]
@@ -2533,20 +3258,20 @@ class FastNx(GdbNx):
             t.start()
         for t in ths:
             t.join()
+        for e in errors:                       # 任何一个线程挂了都要让上层知道
+            if e is not None:
+                raise e
 
-        hits, vals = [], {}
+        hits, raw = array("Q"), bytearray()
+        # 各线程结果按顺序拼回去（和以前一样：分块是按负载分的，不保证全局地址有序）
         for r in results:
             if r:
                 hits.extend(r[0])
-                vals.update(r[1])
-        cap = len(hits) >= self.MAX_HITS
-        if cap:
-            hits = hits[:self.MAX_HITS]
+                raw.extend(r[1])
         sec = time.time() - t0
         note = "扫了 %.0f MB，%.1f 秒（%d 线程）" % (total / 1048576.0, sec, self.WORKERS)
-        self.last_search_note = ("已达 %d 条上限，请再筛一次（%s）" % (self.MAX_HITS, note)
-                                 if cap else note)
-        return hits, vals
+        self.last_search_note = note
+        return hits, raw
 
     def _split_readable(self, addr, n, out):
         """RPM 整块读不了：二分到 64 KB，能读的收下，读不到的丢掉。
@@ -2564,95 +3289,96 @@ class FastNx(GdbNx):
         self._split_readable(addr + half, n - half, out)
 
     def _scan_run(self, addr, ln, size, step, cond, value, value2, fkind,
-                  needle, rx, span, skip_zero, hits, vals):
-        """读一段并扫；里面有不可读页就二分跳过。返回 True 表示到了候选上限。"""
+                  needle, rx, span, skip_zero, hits, raw):
+        """读一段并扫；里面有不可读页就二分跳过。"""
         data = self._rpm(addr, ln)
         if data is not None:
             if skip_zero and cond != C_EQ and data.count(0) == len(data):
-                return False
-            return self._scan_buf(data, addr, size, step, cond, value, value2,
-                                  fkind, needle, rx, span, skip_zero, hits, vals)
+                return
+            self._scan_buf(data, addr, size, step, cond, value, value2,
+                           fkind, needle, rx, span, skip_zero, hits, raw)
+            return
         pieces = []
         self._split_readable(addr, ln, pieces)
         for pa, piece in pieces:
             if skip_zero and cond != C_EQ and piece.count(0) == len(piece):
                 continue
-            if self._scan_buf(piece, pa, size, step, cond, value, value2,
-                              fkind, needle, rx, span, skip_zero, hits, vals):
-                return True
-        return False
-
-    def _eq_regex(self, needle):
-        """「等于」用的正则（按 needle 缓存，多线程共用同一份）。"""
-        cache = getattr(self, "_eq_cache", None)
-        if cache is not None and cache[0] == needle:
-            return cache[1]
-        rx = re.compile(re.escape(bytes(needle)))
-        self._eq_cache = (bytes(needle), rx)
-        return rx
+            self._scan_buf(piece, pa, size, step, cond, value, value2,
+                           fkind, needle, rx, span, skip_zero, hits, raw)
 
     def _scan_buf(self, data, base, size, step, cond, value, value2, fkind,
-                  needle, rx, span, skip_zero, hits, vals):
-        """扫一段连续内存；到候选上限返回 True。"""
-        limit = self.MAX_HITS
+                  needle, rx, span, skip_zero, hits, raw_buf):
+        """扫一段连续内存：命中地址进 hits（array），原始值字节按同顺序进 raw_buf。
+
+        不再有候选上限：每个地址都有可能就是目标，截断会丢结果。
+        """
+        # 命中处理是每条一次 Python 记账：把用得上的东西都提到循环外
+        hadd = hits.append
+        rext = raw_buf.extend
+        match = self._match
+        if fkind:
+            uf = struct.Struct("<f" if size == 4 else "<d").unpack
+        else:
+            uf = struct.Struct({1: "<B", 2: "<H", 4: "<I", 8: "<Q"}[size]).unpack
         if cond == C_EQ:
-            # 相等：用 re.finditer。CPython 的 SRE 对固定字节串走 memchr，
-            # 实测比 bytes.find 循环快 4~5 倍（769 → 3628 MB/s）。
-            rx = self._eq_regex(needle)
+            if skip_zero and data.count(0) == len(data):
+                return                         # 找非 0 值：整块全 0 直接跳
+            # 相等：bytes.find 内部同样走 memchr；命中很密时比 re.search 快 ~1.6 倍
             pos = 0
-            while True:                 # 从 i+1 继续找，连着的能重叠命中
-                m = rx.search(data, pos)
-                if m is None:
+            find = data.find
+            while True:
+                i = find(needle, pos)
+                if i < 0:
                     break
-                i = m.start()
-                if (base + i) % step == 0:
-                    hits.append(base + i)
-                    vals[base + i] = data[i:i + size]
-                    if len(hits) >= limit:
-                        return True
                 pos = i + 1
-            return False
+                if (base + i) % step:
+                    continue
+                hadd(base + i)
+                rext(data[i:i + size])
+            return
         SUB = 0x400000
         for off0 in range(0, len(data), SUB):
             part = data[off0:off0 + SUB]
             pbase = base + off0
             if skip_zero and len(part) >= 8 and part.count(0) == len(part):
                 continue
-            if False:
-                pass
-            elif rx is not None:
-                top = max(0, len(part) - size + 1)
-                for m in rx.finditer(part, 0, top):
+            if rx is not None:
+                # 用 search 逐位推进（允许重叠）：
+                # finditer 是不重叠的，先命中的非槽对齐位置会把后面对齐的槽吞掉，
+                # 表现就是「介于」莫名其妙少了结果
+                pos = 0
+                ln = len(part)
+                while True:
+                    m = rx.search(part, pos)
+                    if m is None:
+                        break
+                    pos = m.start() + 1
                     off = m.start() - span
-                    if off < 0 or (pbase + off) % step:
+                    if off < 0 or off + size > ln or (pbase + off) % step:
                         continue
-                    v = unpack_val(part[off:off + size], size, fkind)
-                    if self._match(v, cond, value, value2):
-                        hits.append(pbase + off)
-                        vals[pbase + off] = part[off:off + size]
-                        if len(hits) >= limit:
-                            return True
+                    one = part[off:off + size]
+                    if match(uf(one)[0], cond, value, value2):
+                        hadd(pbase + off)
+                        rext(one)
             else:
                 top = max(0, len(part) - size + 1)
                 for off in range((-pbase) % step, top, step):
-                    v = unpack_val(part[off:off + size], size, fkind)
-                    if self._match(v, cond, value, value2):
-                        hits.append(pbase + off)
-                        vals[pbase + off] = part[off:off + size]
-                        if len(hits) >= limit:
-                            return True
-        return False
+                    one = part[off:off + size]
+                    if match(uf(one)[0], cond, value, value2):
+                        hadd(pbase + off)
+                        rext(one)
 
 
 # ====================================================================== 搜索
 
 
 # ====================================================================== 搜索
-def iter_blocks(n, a, b, stop=None):
+def iter_blocks(n, a, b, stop=None, skip=None):
     """按块读 [a, b)：正常 1 MB 一块，碰到读不到的页就降到 4 KB 摸清楚再跳过。
 
     yield (地址, 数据)，保证数据一定是从该地址开始的连续有效字节，
     而且整条字节流不会因为失败而错位（read() 已经把收尾 Result 吃干净了）。
+    skip(addr, n) 返回 True 就整块跳过不读（位图里没有命中的段）。
     """
     addr = a
     chunk = READ_CHUNK
@@ -2660,6 +3386,10 @@ def iter_blocks(n, a, b, stop=None):
         if stop and stop():
             return
         k = min(chunk, b - addr)
+        if skip is not None and skip(addr, k):
+            addr += k
+            chunk = READ_CHUNK
+            continue
         data, err = n.read(addr, k)
         if data:
             yield addr, data
@@ -2672,65 +3402,414 @@ def iter_blocks(n, a, b, stop=None):
             addr += k                   # 连 4 KB 都读不到，就当洞跳过
 
 
-def search(n, windows, size, value, cond=C_EQ, value2=None, align=True,
-           progress=None, stop=None, fkind=False):
-    needle = pack_val(value, size, fkind) if cond in (C_EQ, C_BTW) else None
-    hits = []
-    vals = {}
-    # 实机一次 READ 跨段会整段失败（服务端 rm 到边界就 break），
-    # 之后只能 4 KB 一块地试，实测能把 8 MB 拖成 70 秒。
-    # 所以先按映射表把窗口切成「段内」的小段，读的时候永不跨段。
-    segs = []
+def iter_blocks_prefetch(n, a, b, stop=None, skip=None, depth=2):
+    """和 iter_blocks 一样，但下一块在后台先读好，读和算重叠。
+
+    实机的瓶颈是「等网络」，单线程是「读完再算」，加起来白等；
+    这里用一条读线程 + 长度为 depth 的队列，把总时间压到 max(读, 算)。
+    """
+    q = queue.Queue(maxsize=max(1, depth))
+    dead = threading.Event()
+
+    def worker():
+        try:
+            for item in iter_blocks(n, a, b, lambda: dead.is_set() or (stop and stop()),
+                                    skip):
+                if dead.is_set():
+                    return
+                q.put(item)
+        except Exception:               # noqa: BLE001  读线程的异常交给主线程重读
+            pass
+        finally:
+            try:
+                q.put(None, timeout=1.0)
+            except Exception:           # noqa: BLE001
+                pass
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    try:
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            yield item
+    finally:
+        dead.set()
+        while th.is_alive():
+            try:
+                q.get(timeout=0.05)
+            except queue.Empty:
+                pass
+
+
+_TAB_B = {}
+
+
+def _btab(kind, x):
+    key = (kind, x)
+    t = _TAB_B.get(key)
+    if t is None:
+        if kind == "lt":
+            t = bytes(1 if v < x else 0 for v in range(256))
+        elif kind == "le":
+            t = bytes(1 if v <= x else 0 for v in range(256))
+        elif kind == "gt":
+            t = bytes(1 if v > x else 0 for v in range(256))
+        elif kind == "ge":
+            t = bytes(1 if v >= x else 0 for v in range(256))
+        elif kind == "eq":
+            t = bytes(1 if v == x else 0 for v in range(256))
+        else:
+            t = bytes(0 if v == x else 1 for v in range(256))
+        if len(_TAB_B) > 96:
+            _TAB_B.clear()
+        _TAB_B[key] = t
+    return t
+
+
+def _band(a, b):
+    if a is b or a == b:
+        return a
+    if not any(a) or not any(b):
+        return b"\x00" * len(a)
+    return (int.from_bytes(a, "little")
+            & int.from_bytes(b, "little")).to_bytes(len(a), "little")
+
+
+def _bor(a, b):
+    if a is b or a == b:
+        return a
+    if not any(a):
+        return b
+    if not any(b):
+        return a
+    return (int.from_bytes(a, "little")
+            | int.from_bytes(b, "little")).to_bytes(len(a), "little")
+
+
+def mask2(data, cond, value, value2=None):
+    """2 字节类型：拆高低字节用 translate 判定再组合，比 snap_mask 快 10 倍以上。
+
+    小端 u16 = lo + 256 × hi；比较时先比 hi，hi 相等再比 lo。
+    """
+    n = len(data) // 2
+    if n <= 0:
+        return b""
+    hi = data[1:2 * n:2]
+    lo = data[0:2 * n:2]
+    if cond == C_BTW:
+        if value is None or value2 is None:
+            return b"\x01" * n
+        a1, b1 = (value, value2) if value <= value2 else (value2, value)
+        if b1 < 0 or a1 > 65535:      # 整段在类型范围外：一条都不命中
+            return b"\x00" * n
+        a1 = max(0, a1)
+        b1 = min(65535, b1)
+        ge_a = _bor(hi.translate(_btab("gt", a1 >> 8)),
+                    _band(hi.translate(_btab("eq", a1 >> 8)),
+                          lo.translate(_btab("ge", a1 & 255))))
+        le_b = _bor(hi.translate(_btab("lt", b1 >> 8)),
+                    _band(hi.translate(_btab("eq", b1 >> 8)),
+                          lo.translate(_btab("le", b1 & 255))))
+        return _band(ge_a, le_b)
+    x = value
+    if x is None:
+        return b"\x01" * n
+    if x < 0:
+        return b"\x01" * n if cond in (C_GT, C_GE, C_NE) else b"\x00" * n
+    if x > 65535:
+        return b"\x01" * n if cond in (C_LT, C_LE, C_NE) else b"\x00" * n
+    xh, xl = x >> 8, x & 255
+    if cond == C_EQ:
+        return _band(hi.translate(_btab("eq", xh)), lo.translate(_btab("eq", xl)))
+    if cond == C_NE:
+        return _bor(hi.translate(_btab("ne", xh)), lo.translate(_btab("ne", xl)))
+    if cond == C_GT:
+        return _bor(hi.translate(_btab("gt", xh)),
+                    _band(hi.translate(_btab("eq", xh)),
+                          lo.translate(_btab("gt", xl))))
+    if cond == C_GE:
+        return _bor(hi.translate(_btab("gt", xh)),
+                    _band(hi.translate(_btab("eq", xh)),
+                          lo.translate(_btab("ge", xl))))
+    if cond == C_LT:
+        return _bor(hi.translate(_btab("lt", xh)),
+                    _band(hi.translate(_btab("eq", xh)),
+                          lo.translate(_btab("lt", xl))))
+    if cond == C_LE:
+        return _bor(hi.translate(_btab("lt", xh)),
+                    _band(hi.translate(_btab("eq", xh)),
+                          lo.translate(_btab("le", xl))))
+    return b"\x01" * n
+
+
+def _cmp_mask(planes, size, kind, x):
+    """按字节从高到低逐层比较，返回每槽 1 字节的掩码。"""
+    n = len(planes[0])
+    r = None
+    m = None
+    for k in range(size - 1, -1, -1):
+        xk = (x >> (8 * k)) & 0xFF
+        if kind in ("lt", "le"):
+            part = planes[k].translate(_btab("lt", xk))
+        else:
+            part = planes[k].translate(_btab("gt", xk))
+        if m is not None:
+            part = _band(m, part)
+        r = part if r is None else _bor(r, part)
+        e = planes[k].translate(_btab("eq", xk))
+        m = e if m is None else _band(m, e)
+        if not any(m):           # 高位已经全不等：低位再比也不会命中
+            break
+    res = r if r is not None else b"\x00" * n
+    if kind in ("le", "ge"):    # 小于等于 / 大于等于：相等也算
+        res = _bor(res, m if m is not None else b"\x01" * n)
+    return res
+
+
+def mask_n(data, size, cond, value, value2=None):
+    """4 / 8 字节：拆成字节平面逐层比较（translate + 字节级与/或）。
+
+    小端数比较 = 从高字节往下看：某一位更小/更大就定输赢，相等才看下一位。
+    """
+    n = len(data) // size
+    if n <= 0:
+        return b""
+    planes = [data[k:size * n:size] for k in range(size)]
+    lim = 1 << (8 * size)
+    if cond == C_BTW:
+        if value is None or value2 is None:
+            return b"\x01" * n
+        a1, b1 = (value, value2) if value <= value2 else (value2, value)
+        if b1 < 0 or a1 >= lim:       # 整段在类型范围外
+            return b"\x00" * n
+        a1 = max(0, a1)
+        b1 = min(lim - 1, b1)
+        return _band(_cmp_mask(planes, size, "ge", a1),
+                     _cmp_mask(planes, size, "le", b1))
+    x = value
+    if x is None:
+        return b"\x01" * n
+    if x < 0:
+        return b"\x01" * n if cond in (C_GT, C_GE, C_NE) else b"\x00" * n
+    if x >= lim:
+        return b"\x01" * n if cond in (C_LT, C_LE, C_NE) else b"\x00" * n
+    if cond == C_EQ:
+        res = planes[0].translate(_btab("eq", x & 0xFF))
+        for k in range(1, size):
+            res = _band(res, planes[k].translate(_btab("eq", (x >> (8 * k)) & 0xFF)))
+        return res
+    if cond == C_NE:
+        res = planes[0].translate(_btab("ne", x & 0xFF))
+        for k in range(1, size):
+            res = _bor(res, planes[k].translate(_btab("ne", (x >> (8 * k)) & 0xFF)))
+        return res
+    if cond == C_LT:
+        return _cmp_mask(planes, size, "lt", x)
+    if cond == C_LE:
+        return _cmp_mask(planes, size, "le", x)
+    if cond == C_GT:
+        return _cmp_mask(planes, size, "gt", x)
+    if cond == C_GE:
+        return _cmp_mask(planes, size, "ge", x)
+    return b"\x01" * n
+
+
+_MASK1_KIND = {C_EQ: "eq", C_NE: "ne", C_GT: "gt", C_GE: "ge",
+               C_LT: "lt", C_LE: "le"}
+
+
+def mask1(data, cond, value, value2=None):
+    """1 字节类型：用 bytes.translate 做逐字节判定（C 级，比 snap_mask 快几十倍）。"""
+    n = len(data)
+    if cond == C_BTW:
+        if value is None or value2 is None:
+            return b"\x01" * n
+        lo, hi = (value, value2) if value <= value2 else (value2, value)
+        if hi < 0 or lo > 255:
+            return b"\x00" * n
+        lo, hi = max(0, lo), min(255, hi)
+        return _band(data.translate(_btab("ge", lo)), data.translate(_btab("le", hi)))
+    if value is None:
+        return b"\x01" * n
+    if value < 0:
+        return b"\x01" * n if cond in (C_GT, C_GE, C_NE) else b"\x00" * n
+    if value > 255:
+        return b"\x01" * n if cond in (C_LT, C_LE, C_NE) else b"\x00" * n
+    return data.translate(_btab(_MASK1_KIND[cond], value))
+
+
+def cut_segs(n, windows):
+    """把用户选的范围切成「段内」的小段：读的时候永不跨段（跨段整次失败）。"""
     try:
         rl = sorted((r.addr, r.end) for r in n.all_regions() if r.readable)
     except (NxError, OSError, AttributeError):
         rl = None
-    if rl:
-        for a, b in windows:
-            for ra, rb in rl:
-                lo, hi = max(a, ra), min(b, rb)
-                if hi > lo:
-                    segs.append((lo, hi))
-    else:
-        segs = list(windows)
+    if not rl:
+        return list(windows)
+    out = []
+    for a, b in windows:
+        for ra, rb in rl:
+            lo, hi = max(a, ra), min(b, rb)
+            if hi > lo:
+                out.append((lo, hi))
+    return out
+
+
+def _project(n, segs, size, step, cond, value, value2, fkind, sample=8 << 20):
+    """抽 8 MB 估算命中量：决定一开始就走位图，还是先攒地址数组。
+
+    不抽样的话，命中上亿时会先把 2000 万条存进数组再转位图，光转换就要 20 多秒。
+    """
+    if not segs:
+        return 0
+    total = sum(b - a for a, b in segs)
+    a0, b0 = max(segs, key=lambda s: s[1] - s[0])
+    span = b0 - a0
+    if span < 0x100000:
+        return total // max(1, step)        # 太小样本不准，按最坏算
+    k = min(sample, span)
+    start = a0 + ((span - k) // 2 // step) * step
+    try:
+        data, err = n.read(start, k)
+    except (NxError, OSError):
+        return 0
+    if not data or len(data) < size:
+        return 0
+    needle = pack_val(value, size, fkind) if cond == C_EQ else None
+    hits = sum(r[1] for r in block_runs(data, start, size, step, cond,
+                                        value, value2, fkind, needle))
+    return int(hits * (total / float(len(data))))
+
+
+def search(n, windows, size, value, cond=C_EQ, value2=None, align=True,
+           progress=None, stop=None, fkind=False, dense=BIT_DENSE):
+    needle = pack_val(value, size, fkind) if cond in (C_EQ, C_BTW) else None
+    hits = array("Q")
+    raw = bytearray()
+    hadd = hits.append
+    rext = raw.extend
+    # 实机一次 READ 跨段会整段失败（服务端 rm 到边界就 break），
+    # 之后只能 4 KB 一块地试，实测能把 8 MB 拖成 70 秒。
+    # 所以先按映射表把窗口切成「段内」的小段，读的时候永不跨段。
+    segs = cut_segs(n, windows)
     total = sum(b - a for a, b in segs)
     done = 0
     step = size if align else 1
-    for a, b in segs:
-        for addr, data in iter_blocks(n, a, b, stop):
-            if cond == C_EQ:
-                i = data.find(needle)
-                while i >= 0:
-                    if (addr + i) % step == 0:
-                        hits.append(addr + i)
-                        vals[addr + i] = data[i:i + size]
-                    i = data.find(needle, i + 1)
+    cap = int(mem_avail() * MEM_RESERVE)        # 0 = 拿不到内存信息，不限制
+
+    # 稠密模式：命中太多时改存位图（1 bit/槽），地址一个都不存
+    slot_segs = []
+    pref = array("Q")
+    seg_pref = []                 # 与 segs 一一对应：这一段的全局起始槽号
+    if dense:
+        acc = 0
+        for a, b in segs:
+            k = (b - a - size) // step + 1 if b - a >= size else 0
+            if k > 0:
+                seg_pref.append(acc)
+                pref.append(acc)
+                slot_segs.append((a, k))
+                acc += k
             else:
-                lo, hi = (min(value, value2), max(value, value2)) if cond == C_BTW else (value, value)
-                for i in range(0, max(0, len(data) - size + 1), step):
-                    v = unpack_val(data[i:i + size], size, fkind)
-                    if cond == C_BTW and lo <= v <= hi:
-                        hits.append(addr + i)
-                        vals[addr + i] = data[i:i + size]
-                    elif cond == C_GT and v > value:
-                        hits.append(addr + i)
-                        vals[addr + i] = data[i:i + size]
-                    elif cond == C_GE and v >= value:
-                        hits.append(addr + i)
-                        vals[addr + i] = data[i:i + size]
-                    elif cond == C_LT and v < value:
-                        hits.append(addr + i)
-                        vals[addr + i] = data[i:i + size]
-                    elif cond == C_LE and v <= value:
-                        hits.append(addr + i)
-                        vals[addr + i] = data[i:i + size]
-                    elif cond == C_NE and v != value:
-                        hits.append(addr + i)
-                        vals[addr + i] = data[i:i + size]
+                seg_pref.append(0)
+        if acc < dense:              # 整个范围都没这么多槽，不用切
+            dense = 0
+    bm = None
+    n_hit = 0
+    if dense and slot_segs:
+        # 先抽样：命中会很多的话，直接从位图开始，不建那个上亿条的地址数组
+        try:
+            proj = _project(n, segs, size, step, cond, value, value2, fkind)
+        except (NxError, OSError):
+            proj = 0
+        if proj >= dense:
+            bm = BitHits(slot_segs, step)
+            n_hit = 0
+
+    def to_bitmap():
+        """把已经攒下的地址换算成位图（按段指针顺序走，不二分）。"""
+        mem_guard((acc + 7) // 8, "位图结果")
+        bh = BitHits(slot_segs, step, n=len(hits))
+        k = 0
+        ns = len(slot_segs)
+        run_s = -1
+        run_n = 0
+        for a0 in hits:
+            while k < ns and a0 >= slot_segs[k][0] + slot_segs[k][1] * step:
+                k += 1
+            if k >= ns:
+                bh.extra.append(a0)
+                continue
+            base, cnt = slot_segs[k]
+            d = a0 - base
+            if d < 0 or d % step:
+                bh.extra.append(a0)
+                continue
+            s = pref[k] + d // step
+            if s >= bh.total:
+                bh.extra.append(a0)
+            elif (bh.bits[s >> 3] >> (s & 7)) & 1:
+                continue                 # 重复的不重复计
+            elif run_s >= 0 and s == run_s + run_n:
+                run_n += 1
+            else:
+                if run_n:
+                    bh.set_slot_range(run_s, run_n)
+                run_s, run_n = s, 1
+        if run_n:
+            bh.set_slot_range(run_s, run_n)
+        return bh
+
+    for k, (a, b) in enumerate(segs):
+        for addr, data in iter_blocks_prefetch(n, a, b, stop):
+            if bm is None:
+                def emit(s, nn, addr=addr, data=data):
+                    a0 = addr + s * step
+                    if nn == 1:
+                        hadd(a0)
+                        rext(data[s * step:s * step + size])
+                    else:
+                        hits.extend(array("Q", range(a0, addr + (s + nn) * step, step)))
+                        if step == size:
+                            rext(data[s * size:(s + nn) * size])
+                        else:
+                            for j in range(s, s + nn):
+                                rext(data[j * step:j * step + size])
+            elif seg_pref and (addr - a) % step == 0:
+                s0 = seg_pref[k] + (addr - a) // step
+
+                def emit(s, nn, s0=s0):
+                    nonlocal n_hit
+                    bm.set_slot_range(s0 + s, nn)
+                    n_hit += nn
+            else:
+                def emit(s, nn, addr=addr):
+                    nonlocal n_hit
+                    bm.set_addr_run(addr + s * step, nn)
+                    n_hit += nn
+            scan_runs(data, addr, size, step, cond, value, value2, fkind, needle, emit)
+
             done += len(data)
+            if bm is None and dense and len(hits) >= dense:
+                bm = to_bitmap()           # 命中太多：换成位图，地址数组释放
+                n_hit = len(hits)
+                hits = array("Q")
+                raw = bytearray()
+                hadd = hits.append
+                rext = raw.extend
+            if bm is None and cap and len(hits) * (8 + size) > cap:
+                raise NxError(
+                    "候选太多（%s 条，约 %s），已接近可用内存（%s）上限。\n"
+                    "请缩小范围，或用「未知初始值」再筛。"
+                    % (fmt_n(len(hits)), mb(len(hits) * (8 + size)), mb(cap)))
             if progress:
-                progress(done, total, len(hits))
-    return hits, vals
+                progress(done, total, len(hits) if bm is None else n_hit)
+    if bm is not None:
+        bm._n = n_hit
+        return bm, b""
+    return hits, raw
 
 
 # ====================================================================== 指针扫描
@@ -3629,7 +4708,6 @@ class FreeRegs(object):
         return sorted(self.overwritten + self.by_convention)
 
 
-
 def _special_disasm(word):
     """老 capstone 不认识的 PAC / LSE 原子指令（和 Breeze 一样自己解）。"""
     if word in (0xD65F0BFF, 0xD65F0FFF):
@@ -4189,6 +5267,10 @@ class App(object):
         self.hist = []
         self._vals = {}
         self._prev_vals = {}
+        # 上一次**扫描**时的原始值（字节流，和 hits 同顺序）：变类条件用它当基准；
+        # 显示用的 _vals / _prev_vals 会被翻页、自动刷新、刷新值改写，不能拿来当筛选基准
+        self._scan_raw = b""
+        self._scan_sec = None        # 上一次扫描/筛选用时（秒），常驻在「候选」标签里
         self.page_no = 0
         self._scanning = False
         self.cur = 0
@@ -4234,6 +5316,8 @@ class App(object):
         self._prog_lock = threading.Lock()
         self._prog_t = 0.0
         self._prog_start = 0.0
+        self._job_gen = 0            # 重置/断开时 +1，旧任务的结果全部作废
+        self._tls = threading.local()
         root.title("%s v%s - by露易娘" % (APP_NAME, APP_VER))
         self._set_window_icon(root)
         self.conf = load_conf()
@@ -4435,7 +5519,8 @@ class App(object):
         self.vtype.set("4 字节")
         self.vtype.pack(side="left", padx=4)
         ttk.Label(row2, text="条件").pack(side="left")
-        self.cond = ttk.Combobox(row2, values=CONDS, width=8, state="readonly")
+        # 宽度要放得下「未知初始值」（5 个汉字≈10 个字符宽）
+        self.cond = ttk.Combobox(row2, values=CONDS, width=13, state="readonly")
         self.cond.set(C_EQ)
         self.cond.pack(side="left", padx=4)
         self.cond.bind("<<ComboboxSelected>>", lambda e: self.sync_cond())
@@ -4469,7 +5554,8 @@ class App(object):
         row3.pack(fill="x", pady=(8, 0))
         self.b_first = ttk.Button(row3, text="首次搜索", command=self.do_search)
         self.b_first.pack(side="left")
-        Tip(self.b_first, "重新扫一遍全部范围找这个值（运行中要先按取消）")
+        Tip(self.b_first, "重新扫一遍全部范围找这个值（实机会先抓一份约 3 GB 的快照，\n"
+                       "之后再换值条件就只在本地上筛，不用再读设备）")
         self.b_cancel = ttk.Button(row3, text="取消", command=self.do_cancel,
                                    state="disabled")
         self.b_cancel.pack(side="left", padx=4)
@@ -4480,9 +5566,9 @@ class App(object):
         self.b_reset = ttk.Button(row3, text="重置", command=self.clear)
         self.b_reset.pack(side="left", padx=4)
         Tip(self.b_reset, "清空所有候选和值，从头开始")
-        self.b_undo = ttk.Button(row3, text="撤销扫描", command=self.undo_search)
+        self.b_undo = ttk.Button(row3, text="撤销上一步", command=self.undo_search)
         self.b_undo.pack(side="left")
-        Tip(self.b_undo, "撤销返回上次搜索的结果")
+        Tip(self.b_undo, "撤销上一次搜索（只支持撤一步，撤完就置灰）")
         self.count = ttk.Label(row3, text="候选 0")
         self.count.pack(side="left", padx=10)
 
@@ -4521,7 +5607,7 @@ class App(object):
         self.tree = ttk.Treeview(wrap, columns=("addr", "heap", "old", "val", "bytes"),
                                  show="headings", style="Grid.Treeview")
         self.tree.tag_configure("odd", background="#FFF0F3")
-        for c, txt, w in (("addr", "地址", 70), ("heap", "heap", 100),
+        for c, txt, w in (("addr", "地址", 70), ("heap", "模块", 118),
                           ("old", "上次值", 100), ("val", "当前值", 100),
                           ("bytes", "字节", 110)):
             self.tree.heading(c, text=txt)
@@ -4533,7 +5619,7 @@ class App(object):
         self.hit_menu.add_command(label="跳转到内存页", command=self.open_hit)
         self.hit_menu.add_command(label="复制地址", command=self.copy_hit_addr)
         self.hit_menu.add_command(label="计算 heap+ 表达式", command=self.heap_from_hit)
-        self.hit_menu.add_command(label="复制 heap+", command=self.copy_hit_heap)
+        self.hit_menu.add_command(label="复制 heap+/main+", command=self.copy_hit_heap)
         self.hit_menu.add_command(label="指针扫描这个地址", command=self.ptr_from_hit)
         self.hit_menu.add_command(label="添加到监视列表", command=self.hit_to_watch)
         self.hit_menu.add_command(label="制作金手指…", command=self.hit_to_cheat)
@@ -4542,6 +5628,7 @@ class App(object):
         self.hit_menu.add_separator()
         self.hit_menu.add_command(label="删除该行（从结果里过滤掉）", command=self.delete_hit)
         self.tree.bind("<Button-3>", self.popup_hit)
+        self._scan_state(False)      # 初始：没候选/没历史 → 再次搜索、撤销上一步都点不了
 
     # ================================================================== 监视列表
     def _build_watch(self):
@@ -9470,23 +10557,35 @@ class App(object):
     def run(self, fn, done=None, busy="处理中…", on_error=None):
         if busy:
             self.status.config(text=busy)
+        gen = self._job_gen
 
         def work():
+            self._tls.gen = gen
+            def stale():
+                return gen != self._job_gen
             try:
                 r = fn()
             except (NxError, ValueError) as e:
+                if stale():
+                    return
                 self.q.put(("err", on_error, str(e)) if on_error else ("status", "× %s" % e))
                 return
             except OSError as e:
+                if stale():
+                    return
                 self.q.put(("err", on_error, "连接错误：%s" % e) if on_error
                            else ("status", "× 连接错误：%s" % e))
                 return
             except Exception as e:                # noqa: BLE001
                 import traceback
                 traceback.print_exc()
+                if stale():
+                    return
                 msg = "%s: %s" % (type(e).__name__, e)
                 self.q.put(("err", on_error, msg) if on_error
                            else ("status", "× " + msg))
+                return
+            if stale():                            # 被重置了：结果直接丢掉
                 return
             if done:
                 self.q.put(("done", done, r))
@@ -9520,6 +10619,8 @@ class App(object):
                 elif item[0] == "status":
                     self.status.config(text=item[1])
                 elif item[0] == "prog":
+                    if len(item) > 3 and item[3] >= 0 and item[3] != self._job_gen:
+                        continue                     # 重置后旧任务的进度不再刷
                     self.prog["value"] = item[1]
                     self.status.config(text=item[2])
                 elif item[0] == "done":
@@ -9533,7 +10634,7 @@ class App(object):
     def progress(self, done, total, extra=0):
         """进度回调（可能来自多个线程）：限到 10 次/秒，否则主线程光刷界面就卡死。
 
-        带上「已经跑了多少秒」，长任务看着有数。
+        文本里带已用秒数和预计剩余，长任务看着有数。
         """
         now = time.time()
         with self._prog_lock:
@@ -9541,10 +10642,12 @@ class App(object):
                 return
             self._prog_t = now
         sec = now - (self._prog_start or now)
-        self.q.put(("prog", 100.0 * done / max(1, total),
-                    "%.1f / %.1f MB   %.0f%%   命中 %d   已用 %.0f 秒"
-                    % (done / (1 << 20), total / (1 << 20),
-                       100.0 * done / max(1, total), extra, sec)))
+        pct = 100.0 * done / max(1, total)
+        txt = "%.1f / %.1f MB   %.0f%%" % (done / (1 << 20), total / (1 << 20), pct)
+        if extra:
+            txt += "   命中 %d" % extra
+        txt += "   已用 %.0f 秒" % sec
+        self.q.put(("prog", pct, txt, getattr(self._tls, "gen", -1)))
 
     # ---- 连接
     def connect(self):
@@ -9651,6 +10754,8 @@ class App(object):
         没有它，模拟器上改用「每层节点上限」，所以隐藏。
         """
         self._emu = bool(emu)
+        self._apply_conds()
+        self._cond_scopes(self.cond.get())
         self._ptr_num_toggle(emu)
         if emu:
             # 模拟器也允许挑范围（Breeze 默认扫「全部可写区」，对应这里的全部可读写）
@@ -9804,7 +10909,17 @@ class App(object):
         if self.scope.get() not in SCOPES:
             self.scope.set(SCOPES[0])
         self.refresh_region_table()
+        self._fix_scope_values()      # 只校准下拉项，不改当前范围（刷新映射时会走这里）
         self.on_scope()
+
+    def _memmap_resume(self):
+        """枚举映射 / monitor 命令会让模拟器把 CPU 挂住：做完（或出错）都必须放行。"""
+        if not getattr(self.n, "is_emu", False):
+            return
+        try:
+            self.n._ensure_running()
+        except (AttributeError, NxError, OSError):
+            pass
 
     def memmap_refresh(self, quiet=False):
         """重新枚举映射表（游戏加载中映射会陆续多出，手动刷一下或连接后自动刷几次）"""
@@ -9814,11 +10929,14 @@ class App(object):
             return
         if getattr(self, "_scanning", False) or getattr(self, "ptr_busy", False):
             return
+        if getattr(self, "_memmap_busy", False):
+            return              # 上一轮还在枚举：别再发包，两包叠用同一个 stub 会把模拟器顶住
         if not getattr(self.n, "is_emu", False):
             if not quiet:
                 self.status.config(text="实机不用刷新：每次搜索都按当前映射现查")
             return
         old = len(self.regions or [])
+        self._memmap_busy = True
 
         def job():
             try:
@@ -9827,22 +10945,24 @@ class App(object):
                 return self.n.all_regions()
 
         def done(regs):
-            self.regions = regs
-            self.refresh_scopes()
-            self._memmap_btn_state()
-            # 枚举映射会让模拟器挂住 CPU：刷完放行一次，游戏才不会停在那
-            if getattr(self.n, "is_emu", False):
-                try:
-                    self.n._ensure_running()
-                except (AttributeError, NxError, OSError):
-                    pass
-            n_now = len(regs)
-            if not quiet or n_now != old:
-                self.status.config(text="映射已刷新：%d 段%s"
-                                        % (n_now, "" if n_now == old else
-                                           "（之前 %d 段）" % old))
+            try:
+                self.regions = regs
+                self.refresh_scopes()
+                self._memmap_btn_state()
+                n_now = len(regs)
+                if not quiet or n_now != old:
+                    self.status.config(text="映射已刷新：%d 段%s"
+                                            % (n_now, "" if n_now == old else
+                                               "（之前 %d 段）" % old))
+            finally:
+                self._memmap_busy = False
+                self._memmap_resume()        # 刷完（或中途出错）都放行一次
 
-        self.run(job, done, None if quiet else "刷新映射…", on_error=lambda m: None)
+        def fail(msg):
+            self._memmap_busy = False
+            self._memmap_resume()            # 枚举抛异常也要放行，不然游戏一直停着
+
+        self.run(job, done, None if quiet else "刷新映射…", on_error=fail)
 
     def _memmap_auto_refresh(self, left=6, stable=0):
         """刚连上时游戏还在加载（着色器、模块），隔几秒自动再刷几次；两次不变就停。"""
@@ -9853,11 +10973,14 @@ class App(object):
 
         def tick():
             if not self.n or left <= 1:
+                self._memmap_resume()        # 自动刷新的串收手，再放行一次
                 return
             after = len(self.regions or [])
             s = stable + 1 if after == before else 0
             if s < 2:                     # 还在长就继续刷，稳定两轮就收手
                 self.root.after(3000, lambda: self._memmap_auto_refresh(left - 1, s))
+            else:
+                self._memmap_resume()
 
         self.root.after(600, tick)
 
@@ -10028,7 +11151,7 @@ class App(object):
     def sync_cond(self):
         """变动类条件不需要输值，把「值 / HEX / 至」全部置灰。"""
         cond = self.cond.get()
-        need_val = cond not in CHANGE_CONDS
+        need_val = cond not in CHANGE_CONDS and cond != C_UNKNOWN
         st = "normal" if need_val else "disabled"
         try:
             self.value.config(state=st)
@@ -10038,6 +11161,91 @@ class App(object):
         except tk.TclError:
             pass
         self._sync_hex_enabled()
+        self._cond_scopes(cond)
+
+    def _apply_conds(self):
+        """按当前状态重建条件下拉：
+
+        - 模拟器首次搜索只给「未知初始值 / 等于」（其余值条件逐槽比较，作首搜太慢）；
+        - 实机没有「未知初始值」，首次搜索保留全部值条件（已整块比较，读速）；
+        - 「未改变/已改变/增加/减少」要有上一轮结果才有意义。
+        """
+        emu = bool(getattr(self, "_emu", False))
+        has = bool(self.hits)
+        vals = []
+        for c in CONDS:
+            if c == C_UNKNOWN:
+                # 未知初始值：只给模拟器，而且只有首次搜索能用
+                if emu and not has:
+                    vals.append(c)
+            elif c in CHANGE_CONDS:
+                # 未改变/已改变/增加/减少：要有上一轮结果
+                if has:
+                    vals.append(c)
+            elif emu and not has:
+                # 模拟器首次搜索：只给「未知初始值 / 等于」
+                if c == C_EQ:
+                    vals.append(c)
+            else:
+                vals.append(c)
+        try:
+            if list(self.cond["values"]) != vals:
+                self.cond["values"] = vals
+            if self.cond.get() not in vals:
+                self.cond.set(C_EQ)
+                try:                       # 复位成「等于」后值框要能输
+                    self.value.config(state="normal")
+                    self.value2.config(state="disabled")
+                except (AttributeError, tk.TclError):
+                    pass
+        except (AttributeError, tk.TclError):
+            pass
+        return emu
+
+    def _fix_scope_values(self, cond=None, emu=None):
+        """只校准「范围」下拉里有哪些项，不改当前选择、不碰后端。
+
+        刷新映射也会走到这里，所以必须很轻（不然会和模拟器枚举撞上）。
+        """
+        if cond is None:
+            cond = self.cond.get()
+        if emu is None:
+            emu = bool(getattr(self, "_emu", False))
+        allowed = [SC_RANGE, SC_MAINHEAP, SC_HEAP]
+        want = allowed if (cond == C_UNKNOWN and emu) else SCOPES
+        try:
+            if list(self.scope["values"]) != list(want):
+                self.scope["values"] = list(want)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _cond_scopes(self, cond):
+        """「未知初始值」只在 范围 / Main 和 Heap / Heap 下用（且只给模拟器）。
+
+        这几块以外的段（全量可读写 / 线程本地）对游戏数值没意义，
+        全量登记几亿个槽纯属浪费内存。
+        """
+        emu = self._apply_conds()
+        if cond == C_UNKNOWN and not emu:
+            try:
+                self.cond.set(C_EQ)
+            except (AttributeError, tk.TclError):
+                pass
+            cond = C_EQ
+        allowed = [SC_RANGE, SC_MAINHEAP, SC_HEAP]
+        self._fix_scope_values(cond, emu)
+        try:
+            if cond == C_UNKNOWN and self.scope.get() not in allowed:
+                self.scope.set(SC_MAINHEAP)        # 首次搜索后也要强制切
+                self.on_scope()
+                try:
+                    self.status.config(
+                        text="「未知初始值」只在 范围 / Main 和 Heap / Heap 下用，"
+                             "已切到 Main 和 Heap")
+                except (AttributeError, tk.TclError):
+                    pass
+        except (AttributeError, tk.TclError):
+            pass
 
     def scope_windows(self):
         sc = self.scope.get()
@@ -10046,6 +11254,7 @@ class App(object):
             hhi = getattr(self.n, "heap_end", 0) or 0
             rw = [(r.addr, r.end) for r in self.regions
                   if r.readable and (r.perm & 3) == 3]
+            rd = [(r.addr, r.end) for r in self.regions if r.readable]
             if sc == SC_HEAP and hlo and hhi:
                 return merge_ranges([(max(a, hlo), min(b, hhi)) for a, b in rw
                                      if b > hlo and a < hhi])
@@ -10056,7 +11265,12 @@ class App(object):
                             if b > hlo and a < hhi]
                 lo, hi = self.main_range()
                 if lo:
-                    wins.append((lo, hi))
+                    # main 取「main_range 里真实映射到的可读段」（代码 + 数据都要）：
+                    # 不能把 main_range 整条塞进去——它会把 ≤64 KB 的空洞也框进去，
+                    # 直读这些页只能读到 0，于是冒出一堆没映射的候选；
+                    # 也不能只取可写段——那样 main 的代码/只读数据整个消失。
+                    wins.extend((max(a, lo), min(b, hi)) for a, b in rd
+                                if b > lo and a < hi)
                 return merge_ranges(wins)
             return merge_ranges(rw)
         if sc == SC_RANGE:
@@ -10096,13 +11310,14 @@ class App(object):
             pass
 
     def _scan_state(self, running):
-        """扫描中：两个搜索按钮置灰、取消亮起；结束后首次搜索是否可用看是否已锁定。"""
+        """扫描中：搜索按钮置灰、取消亮起；没有候选/没有历史时对应按钮也点不了。"""
         self._scanning = running
         try:
             self.b_first.config(state="disabled" if (running or self._locked) else "normal")
-            self.b_next.config(state="disabled" if running else "normal")
+            self.b_next.config(state="normal" if (self.hits and not running) else "disabled")
             self.b_cancel.config(state="normal" if running else "disabled")
-        except tk.TclError:
+            self.b_undo.config(state="normal" if (self.hist and not running) else "disabled")
+        except (AttributeError, tk.TclError):
             pass
 
     def _lock_scope(self, locked):
@@ -10115,24 +11330,63 @@ class App(object):
         except tk.TclError:
             pass
 
+    def _with_pause(self, fn):
+        """实机：读内存期间先暂停游戏，读完自动恢复（读到的是同一时刻的内存）。
+
+        模拟器不暂停：它的「暂停」是 GDB 中断，整段筛选要冻结几十秒，体验很差。
+        """
+        if getattr(self.n, "is_emu", False):
+            return fn()
+        try:
+            self.n.pause()
+        except NxError:
+            pass
+        try:
+            return fn()
+        finally:
+            try:
+                self.n.resume()
+            except NxError:
+                pass
+
     def do_cancel(self):
         """取消当前正在跑的一轮（搜索 / 再次筛选 / 读值），不影响已有结果。"""
         self.stop = True
         self.status.config(text="已发出取消，当前这一轮会停在中途")
 
+    def _cancelled(self):
+        """这一轮要不要停：手动取消，或者已被「重置」作废（代次变了）。
+
+        代次判断放在本线程里，重置后再开新搜索也不会把旧线程“复活”。
+        """
+        g = getattr(self._tls, "gen", None)
+        return self.stop or (g is not None and g != self._job_gen)
+
     def clear(self):
+        # 重置 = 中断在跑的那一轮：不叫停的话，后台线程会继续读，
+        # 进度条一直走，而且跑完还会把候选又填回来。
+        self._job_gen += 1          # 作废所有在跑的活的结果
+        self.stop = True             # 让扫描循环尽快退出
         self.hits = []
         self._vals = {}
         self._prev_vals = {}
+        self._scan_raw = b""
+        self._scan_sec = None
         self.page_no = 0
         self.hist = []
         self._locked = False
         self._lock_type(False)
         self._lock_scope(False)
+        self._apply_conds()          # 没候选了 → 变化类条件重新隐藏
         self._scan_state(False)
+        try:                         # 进度条回零，状态栏也不再显示“搜索中”
+            self.prog["value"] = 0
+        except Exception:            # noqa: BLE001
+            pass
         self.tree.delete(*self.tree.get_children())
         self.count.config(text="候选 0")
         self.page_lbl.config(text="第 0 / 0 页")
+        self.status.config(text="已重置，后台那一轮已中止")
 
     def do_search(self):
         if not self.n:
@@ -10140,12 +11394,17 @@ class App(object):
             return
         size = TYPES[self.vtype.get()]
         cond = self.cond.get()
+        if cond == C_UNKNOWN and not getattr(self.n, "is_emu", False):
+            self.cond.set(C_EQ)              # 实机：下拉里本来就没这一项
+            self.status.config(text="实机（Noexes）不支持「未知初始值」，已切回「等于」")
+            return
         value = None
         value2 = None
         try:
-            value = self.value_of(self.value)
-            value2 = (self.value_of(self.value2)
-                      if self.value2.get().strip() else None)
+            if cond != C_UNKNOWN:          # 未知初始值不比较数值，值框不用读
+                value = self.value_of(self.value)
+                value2 = (self.value_of(self.value2)
+                          if self.value2.get().strip() else None)
             ws = self.scope_windows()
         except ValueError as e:
             messagebox.showerror("参数", "值/范围格式不对：%s" % e)
@@ -10154,7 +11413,7 @@ class App(object):
             messagebox.showinfo("范围", "没有可搜索的窗口（先选「全部可读写」或「Main 和 Heap」范围）")
             return
         if cond == C_BTW and value2 is None:
-            messagebox.showerror("参数", "「介于」需要在右边再填一个值")
+            messagebox.showerror("参数", "「介于」需要在右边「至」再填一个值")
             return
         if cond in CHANGE_CONDS:
             messagebox.showerror("条件", "「%s」需要先有一轮结果，请用「再次搜索」" % cond)
@@ -10170,19 +11429,42 @@ class App(object):
 
         def job():
             self.n.last_search_note = ""
+            if cond == C_UNKNOWN:            # 未知初始值：只存快照，不比较
+                return self._snap_read(ws, size, fkind,
+                                       self._cancelled, self.progress), None, None
             sf = getattr(self.n, "search_first", None)   # PC connect：服务端扫
             if sf is not None:
-                return sf(size, value, cond, value2, fkind,
-                          stop=lambda: self.stop, progress=self.progress,
-                          align=align, windows=ws)
+                # 先估一下命中量：上亿条时走带位图的那条，否则地址数组会吃十几 GB，
+                # 而且后面的「再次搜索」只能逐条比，慢很多。
+                try:
+                    segs = cut_segs(self.n, ws) or ws
+                except (NxError, OSError, AttributeError):
+                    segs = ws
+                step0 = size if align else 1
+                try:
+                    proj = _project(self.n, segs, size, step0, cond, value, value2,
+                                    fkind)
+                except (NxError, OSError):
+                    proj = 0
+                if proj > BIT_DENSE:
+                    self.n.last_search_note = "预计约 %s 个命中，已改走位图" % fmt_n(proj)
+                    h, r = search(self.n, ws, size, value, cond, value2,
+                                  align=align, progress=self.progress,
+                                  stop=self._cancelled, fkind=fkind)
+                    return h, r, None
+                hits, raw = sf(size, value, cond, value2, fkind,
+                               stop=self._cancelled, progress=self.progress,
+                               align=align, windows=ws)
+                return hits, raw, None
             try:
                 self.n.pause()
             except NxError:
                 pass
             try:
-                return search(self.n, ws, size, value, cond, value2,
-                              align=align, progress=self.progress,
-                              stop=lambda: self.stop, fkind=fkind)
+                hits, raw = search(self.n, ws, size, value, cond, value2,
+                                   align=align, progress=self.progress,
+                                   stop=self._cancelled, fkind=fkind)
+                return hits, raw, None
             finally:
                 try:
                     self.n.resume()
@@ -10190,23 +11472,45 @@ class App(object):
                     pass
 
         def done(r):
-            self._scan_state(False)
-            hits, vals = r
-            self.hist.append((list(self.hits), dict(self._prev_vals), dict(self._vals)))
-            self._prev_vals = dict(vals)
-            self._vals = dict(vals)
-            self.page_no = 0
-            self.hits = hits
-            self.show_hits(size, vals)
-            note = getattr(self.n, "last_search_note", "")
+            hits, raw, snap = r
+            if hits is None:                 # 取消 / 读失败
+                self._scan_state(False)
+                self.status.config(text="已取消：快照没建起来，再点一次「首次搜索」")
+                return
             sec = time.time() - (self._prog_start or time.time())
+            self._scan_sec = sec           # 用时常驻在「候选」标签里
+            self._undo_set()
+            self.page_no = 0
+            if isinstance(hits, SnapScan):   # 未知初始值：快照
+                self.hits = hits
+                self._vals = {}
+                self._prev_vals = {}
+                self._scan_raw = b""
+                self.show_hits(size, None)
+            else:
+                # hits 是 array('Q')，raw 是按同顺序排的原始值字节（不再建 dict）
+                self._prev_vals = {}
+                self._vals = {}
+                self._scan_raw = raw
+                self.hits = hits
+                self.show_hits(size, None)
+            self._apply_conds()              # 有候选了 → 解锁「未改变/已改变/增加/减少」
+            self._scan_state(False)          # 先更新 hits/hist，再刷新按钮状态
+            note = getattr(self.n, "last_search_note", "")
+            if isinstance(hits, SnapScan):
+                self.q.put(("prog", 100.0, "快照完成：%s 个槽 / %s，共 %.1f 秒"
+                            % (fmt_n(len(hits)), mb(hits.nbytes), sec)))
+                return
+            if isinstance(hits, BitHits):
+                self.q.put(("prog", 100.0, "搜索完成：%s 个候选（位图 %s，共 %.1f 秒）"
+                            % (fmt_n(len(hits)), mb(hits.nbytes), sec)))
+                return
             if note:
                 self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%s，共 %.1f 秒）"
                             % (len(hits), note, sec)))
             else:
                 self.q.put(("prog", 100.0, "搜索完成：%d 个候选（%d 段 / %s，共 %.1f 秒）"
                             % (len(hits), len(ws), mb(sum(b - a for a, b in ws)), sec)))
-            self.count.config(text="候选 %d（%.1f 秒）" % (len(hits), sec))
 
         def fail(msg):
             self._scan_state(False)
@@ -10219,6 +11523,426 @@ class App(object):
         self._scan_state(True)
         self.run(job, done, "搜索中…（已用 0 秒）", on_error=fail)
 
+    # ---- 未知初始值：建快照 / 快照筛选
+    def _hits_copy(self):
+        """撤销历史用：array / 快照 / 位图直接引用（它们不再原地改），list 才拷。"""
+        if isinstance(self.hits, (SnapScan, BitHits, array)):
+            return self.hits
+        return list(self.hits)
+
+    def _read_block(self, addr, n):
+        """快照/筛选用的大块读。
+
+        模拟器（FastNx）必须走 RPM 直读：堆里很多未映射页，
+        `read()` 会逐块退回 GDB（16 MB/s），6.9 GB 直接拖成两三分钱。
+        这里只做「能读多少读多少」，读不到的页留 0（槽位要对得上）。
+        """
+        if getattr(self.n, "hproc", None) and hasattr(self.n, "_rpm"):
+            data = self.n._rpm(addr, n)      # 整块能读就直接用，不多拷一份
+            if data is not None:
+                return data
+            out = bytearray(n)
+            fill = getattr(self.n, "_fill_rpm", None)
+            if fill is not None:                 # 复用后端那份二分（页对齐、不回退 GDB）
+                fill(addr, n, out, 0)
+            return out
+        try:
+            data, _err = self.n.read(addr, n)
+        except Exception:                    # noqa: BLE001
+            return b""
+        return data or b""
+
+    def _read_into(self, addr, n, buf, off):
+        """把 [addr, addr+n) 尽量直接读进 buf[off:]。
+
+        模拟器直读时走 ReadProcessMemory 直接落盘（不再多一节 bytes 拷贝）；
+        读不到就二分到一页，读不到的字节保持 buf 原样（新分配时就是 0）。
+        """
+        fn = getattr(self.n, "_fill_rpm", None)
+        if fn is not None:
+            fn(addr, n, buf, off)
+            return n
+        data = self._read_block(addr, n)     # 实机 / GDB 兜底：普通读
+        m = min(len(data), n)
+        if m:
+            buf[off:off + m] = data[:m]
+        return m
+
+    def _undo_set(self):
+        """CE 式撤销：只留最近一步；撤完按钮就置灰，不再支持多步。"""
+        self.hist = [(self._hits_copy(), dict(self._prev_vals),
+                      dict(self._vals), self._scan_raw)]
+
+    def _snap_read(self, windows, size, fkind, stop, progress):
+        """未知初始值：把范围内每个对齐槽的现值存成（段表, 值数组）。
+
+        不做内存检查——范围太大就是 MemoryError，程序会弹「搜索失败」不崩。
+        """
+        tc = ("f" if size == 4 else "d") if fkind else TC_OF[size]
+        bases, counts = [], []
+        for a, b in windows:
+            k = (b - a) // size
+            if k:
+                bases.append(a)
+                counts.append(k)
+        if not bases:
+            return None
+        total = sum(counts) * size or 1
+        # 一次性分配 + 切片写入：array 反复 append 会每次重分配，
+        # 实测 1 GB 要 2.27 秒，预留写入只要 0.31 秒
+        mem_guard(total, "「未知初始值」快照")     # 先预估，别等它卡死/撑爆
+        vals = bytearray(total)
+        done, t_last, off = 0, 0.0, 0
+        for base, cnt in zip(bases, counts):
+            addr = base
+            left = cnt * size
+            while left > 0:
+                if stop():
+                    return None
+                k = min(0x800000, left)
+                self._read_into(addr, k, vals, off)     # 直读进缓冲区，少一次全量拷贝
+                # 读不到的字节留 0（vals 本身就是 0）
+                addr += k
+                left -= k
+                off += k
+                done += k
+                now = time.time()
+                if progress and now - t_last > 0.15:
+                    t_last = now
+                    progress(done, total)
+        if progress:
+            progress(total, total)
+        return SnapScan(bases, counts, size, tc, vals, fkind)
+
+    def _float_mask(self, oldb, newb, size, cond, value, value2):
+        """浮点没法按位整块比，只能逐槽（浮点在整范围上本来就用得少）。"""
+        fmt = "<f" if size == 4 else "<d"
+        up = struct.unpack
+        n = len(newb) // size
+        out = bytearray(n)
+        for i in range(n):
+            o = up(fmt, oldb[i * size:(i + 1) * size])[0]
+            v = up(fmt, newb[i * size:(i + 1) * size])[0]
+            if cond == C_BTW:
+                lo, hi = (value, value2) if value <= value2 else (value2, value)
+                ok = True if lo is None or hi is None else lo <= v <= hi
+            else:
+                ok = _cond_ok(cond, v, o, value)
+            if ok:
+                out[i] = 1
+        return bytes(out)
+
+    def _snap_filter(self, snap, cond, value, value2, stop, progress):
+        """快照模式「再次搜索」：边读边按条件筛，结果还是（段表, 值数组）。
+
+        相邻候选（空隙 < 4KB）会被并成一次大块读：筛完只剩零星地址后，
+        逐个地址小读会把实机的网络往返拖死。
+
+        """
+        size, tc, fkind = snap.size, snap.tc, snap.fkind
+        if snap.vals is None:
+            return None
+        mem_guard(snap.nbytes, "再次筛选")     # 结果可能和快照一样大（最坏情况 2 份）
+        old_mv = memoryview(snap.vals).cast("B")
+        cum = snap._cum()
+        nb_bases, nb_counts = array("Q"), array("Q")
+        ba, bc = nb_bases, nb_counts          # 热循环里的局部引用（少一次属性查找）
+        new_vals = array(tc)
+        total = snap.nbytes or 1
+        done, t_last = 0, 0.0
+        GAP, MAXREAD, PAGE = 0x1000, 0x8000, 0x1000
+        reader = self._read_block
+        ns = len(snap.bases)
+        i = 0
+        while i < ns:
+            b0 = snap.bases[i]
+            # 页对齐：同一个 4 KB 页里的候选共用一次读
+            # （筛完只剩散点后，每次只读 4 字节会把读调用数量放到百万级）
+            wbase = (b0 & ~(PAGE - 1)) if b0 % size == 0 else b0
+            wend = b0 + snap.counts[i] * size
+            j = i + 1
+            while j < ns:
+                b2 = snap.bases[j]
+                e2 = b2 + snap.counts[j] * size
+                if (b2 - wend > GAP or e2 - wbase > MAXREAD
+                        or (b2 - b0) % size):
+                    break
+                wend = e2
+                j += 1
+            rend = max(wend, wbase + PAGE) if wbase != b0 else wend
+            pos = wbase
+            while pos < rend:
+                if stop():
+                    return None
+                k = min(MAXREAD, rend - pos)
+                buf = reader(pos, k)
+                if len(buf) < k:                 # 读不到的部分记 0，槽位要对得上
+                    buf += bytes(k - len(buf))
+                whole = len(buf) == k
+                for t in range(i, j):            # 只处理这一块里覆盖到的段
+                    sb = snap.bases[t]
+                    slen = snap.counts[t] * size
+                    s0 = max(sb, pos)
+                    s1 = min(sb + slen, pos + k)
+                    if s1 <= s0:
+                        continue
+                    # 一段占满整块时直接用 buf，不多拷一份
+                    data = buf if (whole and s0 == pos and s1 == pos + k) \
+                        else buf[s0 - pos:s1 - pos]
+                    n = (s1 - s0) // size
+                    if n <= 0:
+                        continue
+                    mv = memoryview(data)
+                    idx = cum[t] + (s0 - sb) // size
+                    if cond == C_EQ and not fkind and n > 256:
+                        # 「等于」用 memchr 扫：稀疏时比整块按位比较快几十倍；
+                        # 命中太密（> n/32）再回退整块比较（不再先 count 多扫一遍）
+                        needle = pack(value, size)
+                        hinge = max(64, n // 32)
+                        found, p = [], 0
+                        while True:
+                            a = data.find(needle, p)
+                            if a < 0:
+                                break
+                            p = a + 1
+                            if a % size:             # 只认槽对齐的位置
+                                continue
+                            found.append(a)
+                            if len(found) > hinge:
+                                found = None
+                                break
+                        if found is not None:
+                            for a in found:          # 连着的命中会在这里合并成一段
+                                st = s0 + a
+                                if ba and ba[-1] + bc[-1] * size == st:
+                                    bc[-1] += 1
+                                else:
+                                    ba.append(st)
+                                    bc.append(1)
+                                new_vals.frombytes(mv[a:a + size])
+                            continue
+                    # 旧值拷成 bytes：bytes 的 memcmp 和 from_bytes 都比 memoryview / bytearray 快得多
+                    oldb = old_mv[idx * size:(idx + n) * size].tobytes()
+                    if cond in (C_SAME, C_DIFF, C_INC, C_DEC) and oldb == data:
+                        # 整块一个字节都没变（游戏内存绝大部分是这样）：
+                        # memcmp 一下就定结果，不用逐槽按位比
+                        if cond == C_SAME:
+                            if ba and ba[-1] + bc[-1] * size == s0:
+                                bc[-1] += n
+                            else:
+                                ba.append(s0)
+                                bc.append(n)
+                            new_vals.frombytes(mv)
+                        continue
+                    if fkind:
+                        mask, flag = self._float_mask(oldb, data, size, cond,
+                                                      value, value2), None
+                    else:
+                        mask, flag = snap_mask(oldb, data, size, cond,
+                                               value, value2)
+                    if mask is None:
+                        if flag:                 # 整块全留
+                            if ba and ba[-1] + bc[-1] * size == s0:
+                                bc[-1] += n
+                            else:
+                                ba.append(s0)
+                                bc.append(n)
+                            new_vals.frombytes(mv)
+                        continue
+                    p = 0
+                    while True:                  # 连段直接写进数组，不建元组
+                        a = mask.find(b"\x01", p)
+                        if a < 0:
+                            break
+                        b_ = mask.find(b"\x00", a)
+                        if b_ < 0:
+                            b_ = n
+                        st = s0 + a * size
+                        if ba and ba[-1] + bc[-1] * size == st:
+                            bc[-1] += b_ - a
+                        else:
+                            ba.append(st)
+                            bc.append(b_ - a)
+                        new_vals.frombytes(mv[a * size:b_ * size])
+                        p = b_
+                pos += k
+                done += k
+                now = time.time()
+                if progress and now - t_last > 0.15:
+                    t_last = now
+                    progress(min(done, total), total)
+            i = j
+        if progress:
+            progress(total, total)
+        return SnapScan(nb_bases, nb_counts, size, tc, new_vals, fkind)
+
+    def _next_snap(self, size, fkind, cond, value, value2):
+        """未知初始值的「再次搜索」：当前值 vs 快照值（只读一遍，边读边筛）。"""
+        snap = self.hits
+        if snap.vals is None:
+            self.status.config(text="这一步的数值基准已释放（省内存），请「重置」后重新搜「未知初始值」")
+            return
+        total = snap.nbytes
+
+        def job():
+            # 每轮都读「当前」内存：快照是旧的，改了值就比不上了
+            return self._with_pause(
+                lambda: self._snap_filter(snap, cond, value, value2,
+                                          self._cancelled, self.progress))
+
+        def done(r):
+            if r is None:
+                self._scan_state(False)
+                self.status.config(text="已取消，原来的候选没动")
+                return
+            self._scan_sec = time.time() - (self._prog_start or time.time())
+            self._undo_set()
+            self.hits = r
+            self.page_no = 0
+            self.show_hits(size, None)
+            self._scan_state(False)
+            self.status.config(text="再次筛选：剩 %s 个 / %s"
+                               % (fmt_n(len(r)), mb(r.nbytes)))
+
+        def fail(msg):
+            self._scan_state(False)
+            self.status.config(text="× " + str(msg).splitlines()[0])
+
+        self.stop = False
+        self.prog["value"] = 0
+        self._prog_start = time.time()
+        self._scan_state(True)
+        self.run(job, done, "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total),
+                 on_error=fail)
+
+    def _next_bitmap(self, size, fkind, cond, value, value2):
+        """稠密结果的「再次搜索」：整段重读 + 整块比较，结果和旧位图取交集。
+
+        内存 = 新旧两份位图（槽数 ÷ 8）+ 一个读块，和命中条数无关。
+        """
+        bh = self.hits
+        if cond in CHANGE_CONDS:
+            self.status.config(text="结果太多（%s 条），变化类条件请先筛到 %s 条以内"
+                               % (fmt_n(len(bh)), fmt_n(BIT_DENSE)))
+            return
+        if bh.step == 1 and len(bh) > BIT_DENSE:
+            self.status.config(text="未对齐的稠密结果暂不支持再筛，请勾上「对齐」或缩小范围")
+            return
+        step = bh.step
+        needle = pack_val(value, size, fkind) if cond == C_EQ else None
+        total = sum((c - 1) * step + size for _a, c in bh.segs) or 1
+
+        def job():
+            def run():
+                out = BitHits(bh.segs, step)
+                done = 0
+                n_out = [0]
+                bits = bh.bits
+                nbits = len(bits)
+                for k, (base, cnt) in enumerate(bh.segs):
+                    end = base + (cnt - 1) * step + size
+                    s_base = bh.starts[k]
+
+                    def skip(a0, nb, s_base=s_base, base=base):
+                        """这一块对应位图里一个都没命中就别读了（省网络）。"""
+                        s0 = s_base + (a0 - base) // step
+                        b0 = s0 >> 3
+                        b1 = min(nbits, ((s0 + nb // step) >> 3) + 1)
+                        return b0 < b1 and not any(bits[b0:b1])
+
+                    for addr, data in iter_blocks_prefetch(self.n, base, end,
+                                                           stop=self._cancelled,
+                                                           skip=skip):
+                        if self.stop:
+                            return None
+                        if addr % step == 0:
+                            s0 = bh.starts[k] + (addr - base) // step
+
+                            def emit(s, n, s0=s0):
+                                out.set_slot_range(s0 + s, n)
+                                n_out[0] += n
+                            scan_runs(data, addr, size, step, cond, value,
+                                      value2, fkind, needle, emit)
+                        else:                        # 不在槽网格上：逐槽兜底
+                            for i in range(0, len(data) - size + 1, step):
+                                a = addr + i
+                                if a % step:
+                                    continue
+                                s = bh.slot_of(a)
+                                if s < 0 or not (bh.bits[s >> 3] >> (s & 7)) & 1:
+                                    continue
+                                v = unpack_val(data[i:i + size], size, fkind)
+                                if ((cond == C_BTW and
+                                     min(value, value2) <= v <= max(value, value2))
+                                        or (cond == C_GT and v > value)
+                                        or (cond == C_GE and v >= value)
+                                        or (cond == C_LT and v < value)
+                                        or (cond == C_LE and v <= value)
+                                        or (cond == C_NE and v != value)
+                                        or (cond == C_EQ and v == value)):
+                                    out.set_slot_range(s, 1)
+                                    n_out += 1
+                        done += len(data)
+                        self.progress(done, total, n_out[0])   # 已用/剩余秒数在状态栏
+                        time.sleep(0)
+                rc = out.and_in_place(bh)
+                if rc < 0:
+                    return None, None
+                if rc <= 500000:
+                    arr = out.to_array()
+                    got = self.n.read_spans(list(arr), size)
+                    raw = bytearray()
+                    for a in arr:
+                        v = got.get(a)
+                        raw.extend(v if (v and len(v) >= size)
+                                   else b"\x00" * size)
+                    return arr, bytes(raw)
+                return out, None
+            return self._with_pause(run)
+
+        def done(r):
+            if r is None:
+                self._scan_state(False)
+                self.status.config(text="已取消，原来的候选没动")
+                return
+            hits, raw = r
+            if hits is None:
+                self._scan_state(False)
+                self.status.config(text="× 再次筛选失败：位图布局不一致")
+                return
+            self._scan_sec = time.time() - (self._prog_start or time.time())
+            self._undo_set()
+            self.hits = hits
+            self._scan_raw = raw or b""
+            self._vals = {}
+            self._prev_vals = {}
+            self.page_no = 0
+            self.show_hits(size, None)
+            self._scan_state(False)
+            self.status.config(text="再次筛选：剩 %s 个%s"
+                               % (fmt_n(len(hits)),
+                                  (" / 位图 %s" % mb(hits.nbytes))
+                                  if isinstance(hits, BitHits) else ""))
+
+        def fail(msg):
+            self._scan_state(False)
+            self.status.config(text="× " + str(msg).splitlines()[0])
+
+        self.stop = False
+        self.prog["value"] = 0
+        self._prog_start = time.time()
+        self._scan_state(True)
+        self.run(job, done, "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total),
+                 on_error=fail)
+
+    def _sec_text(self):
+        """候选标签后面的「（x.x 秒）」，没有就空；快照模式额外标「快照」。"""
+        sec = getattr(self, "_scan_sec", None)
+        if sec is None:
+            return ""
+        return ("（快照 %.1f 秒）" % sec) if isinstance(self.hits, SnapScan) \
+            else ("（%.1f 秒）" % sec)
+
     def show_hits(self, size, vals=None):
         """只渲染当前页；值先显 ?，再后台补上本页的值。"""
         if vals is not None:
@@ -10227,9 +11951,10 @@ class App(object):
         self.tree.delete(*self.tree.get_children())
         for i, a in enumerate(rows):
             self._row(a, size, i)
-        self.count.config(text="候选 %d" % len(self.hits))
-        self.page_lbl.config(text="第 %d / %d 页（每页 %d 条）"
-                                  % (self.page_no + 1, total, self._page_size()))
+        self.count.config(text="候选 %s%s" % (fmt_n(len(self.hits)),
+                                              self._sec_text()))
+        self.page_lbl.config(text="第 %s / %s 页"
+                                  % (fmt_n(self.page_no + 1), fmt_n(total)))
         if vals is None and self.n and rows:
             self.fetch_vals(size, rows)
 
@@ -10270,9 +11995,31 @@ class App(object):
             return
         if a not in self.hits:
             return
-        self.hist.append((list(self.hits), dict(self._prev_vals), dict(self._vals)))
-        self.hits.remove(a)
+        self._undo_set()
+        if isinstance(self.hits, SnapScan):
+            self.hits = self.hits.without(a)
+        elif isinstance(self.hits, BitHits):
+            self.hits = self.hits.without(a)
+            self.show_hits(TYPES[self.vtype.get()])
+            self._scan_state(False)
+            self.status.config(text="已删除 0x%X，剩 %d 个" % (a, len(self.hits)))
+            return
+        elif isinstance(self.hits, array):
+            try:
+                i = self.hits.index(a)
+            except ValueError:
+                return
+            size = TYPES[self.vtype.get()]
+            n_before = len(self.hits)
+            # 不原地 del：撤销历史里引用的就是这份 array
+            self.hits = self.hits[:i] + self.hits[i + 1:]
+            raw = self._scan_raw or b""
+            if size and len(raw) == n_before * size:      # 基准值同步删掉一槽
+                self._scan_raw = raw[:i * size] + raw[(i + 1) * size:]
+        else:
+            self.hits.remove(a)
         self.show_hits(TYPES[self.vtype.get()])
+        self._scan_state(False)          # 删到空时「再次搜索」也要置灰
         self.status.config(text="已删除 0x%X，剩 %d 个" % (a, len(self.hits)))
 
     def _row(self, a, size, idx=None):
@@ -10485,26 +12232,53 @@ class App(object):
     def _redraw_rows(self):
         self._refresh_rows(TYPES[self.vtype.get()])
 
+    def _heap_bounds(self):
+        """heap 的 [头, 尾)：后端给了 heap_end 就用，否则从映射表里取包住堆头的那一段。"""
+        h0 = (getattr(self.n, "heap_addr", 0) if self.n else 0) or 0
+        h1 = (getattr(self.n, "heap_end", 0) if self.n else 0) or 0
+        if h0 and h1 > h0:
+            return h0, h1
+        if not h0:
+            h0 = self.heap_first()
+            if not h0:
+                return 0, 0
+        end = h0
+        for r in sorted(self.regions or [], key=lambda r: r.addr):
+            if r.addr <= end < r.end:
+                end = max(end, r.end)
+        return h0, end if end > h0 else h0
+
+    def _mod_expr(self, addr):
+        """地址 → heap+偏移 / main+偏移（都带上下界）；两边都不在返回 None。"""
+        if not self.n or not addr:
+            return None
+        h0, h1 = self._heap_bounds()
+        if h0 and h0 <= addr < h1:
+            return "heap+%X" % (addr - h0)
+        m0, m1 = self.main_range()
+        if m0 and m0 <= addr < m1:
+            return "main+%X" % (addr - m0)
+        return None
+
     def _heap_expr_of(self, addr):
-        """地址 → heap+偏移 表达式；不在 heap 里（或还没连上）返回 "-"。"""
-        base = self.heap_first()
-        if not base or addr < base:
-            return "-"
-        return "heap+%X" % (addr - base)
+        """结果表那一列：heap+… / main+… / 都不在返回 "-"。"""
+        return self._mod_expr(addr) or "-"
 
     def copy_hit_heap(self):
-        """右键：复制选中行的 heap+ 完整表达式。"""
+        """右键：复制选中行的 heap+/main+ 完整表达式。"""
         addr = self._hit_sel_addr()
         if not addr:
             return
-        expr = self._heap_expr_of(addr)
-        if expr == "-":
-            base = self.heap_first()
-            if not base:
-                self.status.config(text="还没连上游戏，不知道 heap 头在哪")
+        expr = self._mod_expr(addr)
+        if not expr:
+            h0, h1 = self._heap_bounds()
+            m0, m1 = self.main_range()
+            if not h0 and not m0:
+                self.status.config(text="还没连上游戏，不知道 main / heap 在哪")
             else:
-                self.status.config(text="0x%X 不在 heap 里（heap 从 0x%X 开始）"
-                                        % (addr, base))
+                self.status.config(
+                    text="0x%X 不在 main / heap 里（main 0x%X~0x%X，heap 0x%X~0x%X）"
+                         % (addr, m0, m1, h0, h1))
             return
         self.copy_text(expr)
         self.status.config(text="已复制 " + expr)
@@ -10566,13 +12340,23 @@ class App(object):
         self.run(job, done, None)
 
     def undo_search(self):
+        """CE 式：只能退一步，退完就清空历史（按钮随之置灰）。"""
         if not self.hist:
-            self.status.config(text="没有更早的结果了")
+            self.status.config(text="没有可撤销的步骤了（只支持撤一步）")
             return
-        self.hits, self._prev_vals, self._vals = self.hist.pop()
+        self.hits, self._prev_vals, self._vals, self._scan_raw = self.hist.pop()
+        self.hist = []
+        self._scan_sec = None
         self.page_no = 0
         self.show_hits(TYPES[self.vtype.get()], self._vals)
-        self.status.config(text="已退回上一次结果：%d 个" % len(self.hits))
+        self._apply_conds()
+        self._scan_state(False)
+        if isinstance(self.hits, SnapScan) and self.hits.vals is None:
+            self.status.config(text="已退回上一次结果：%s 个（数值基准已释放，要筛得重新搜）"
+                               % fmt_n(len(self.hits)))
+        else:
+            self.status.config(text="已退回上一次结果：%s 个（已无可撤销步骤）"
+                               % fmt_n(len(self.hits)))
 
     def refresh_vals(self):
         """只刷新当前页的数值，但对比基准取自全部已读过的值。"""
@@ -10590,24 +12374,41 @@ class App(object):
         size = TYPES[self.vtype.get()]
         fkind = self._is_float()
         cond = self.cond.get()
+        if cond == C_UNKNOWN:
+            messagebox.showinfo("条件", "「未知初始值」只能用于首次搜索")
+            return
         value = None
+        value2 = None
         if cond not in CHANGE_CONDS:            # 变动类条件不需要输值
             try:
                 value = self.value_of(self.value)
+                value2 = (self.value_of(self.value2)
+                          if self.value2.get().strip() else None)
             except ValueError:
                 messagebox.showerror("参数", "值格式不对")
                 return
+            if cond == C_BTW and value2 is None:
+                messagebox.showerror("条件", "「介于」需要在右边「至」再填一个值")
+                return
         self.res_hex.set(bool(self.is_hex.get()))
-        old = list(self.hits)
+        if isinstance(self.hits, SnapScan):
+            self._next_snap(size, fkind, cond, value, value2)   # 快照模式：整块比较
+            return
+        if isinstance(self.hits, BitHits):
+            self._next_bitmap(size, fkind, cond, value, value2)  # 稠密模式：整块比较
+            return
+        hits_all = self.hits              # array('Q')
+        base_raw = self._scan_raw or b""  # 上次扫描的原始值，和 hits_all 同顺序
+        total = len(hits_all) * size      # 本轮要读的字节数（给状态栏算秒数）
 
-        def job():
-            keep = []
-            read = {}
-            n_old = len(old)
+        def _do():
+            keep = array("Q")
+            raw_next = bytearray()
+            n_old = len(hits_all)
             for i0 in range(0, n_old, 8192):
                 if self.stop:
                     break
-                part = old[i0:i0 + 8192]
+                part = hits_all[i0:i0 + 8192]
 
                 def part_prog(d, t, i0=i0):
                     sec = time.time() - (self._prog_start or time.time())
@@ -10616,15 +12417,15 @@ class App(object):
                                 % (i0 + d, n_old, len(keep), sec)))
 
                 got = self.n.read_spans(part, size, progress=part_prog)
-                for a in part:
-                    raw = got.get(a)
-                    if not raw:
+                for j, a in enumerate(part):
+                    one = got.get(a)
+                    if not one:
                         continue
-                    v = unpack_val(raw, size, fkind)
+                    v = unpack_val(one, size, fkind)
                     prev = None
-                    _pv = self._vals.get(a)
-                    if _pv and len(_pv) >= size:
-                        prev = unpack_val(_pv, size, fkind)
+                    k = (i0 + j) * size          # 基准值在 base_raw 里的位置
+                    if k + size <= len(base_raw):
+                        prev = unpack_val(base_raw[k:k + size], size, fkind)
                     if cond == C_SAME:
                         ok = prev is not None and v == prev
                     elif cond == C_DIFF:
@@ -10642,25 +12443,30 @@ class App(object):
                               or (cond == C_LE and v <= value))
                     if ok:
                         keep.append(a)
-                        read[a] = raw
+                        raw_next.extend(one)
                 self.q.put(("prog", 100.0 * min(i0 + 8192, n_old) / max(1, n_old),
                             "再次筛选 %d / %d　剩 %d　已用 %.0f 秒"
                             % (min(i0 + 8192, n_old), n_old, len(keep),
                                time.time() - (self._prog_start or time.time()))))
-            return keep, read
+            return keep, raw_next
+
+        def job():
+            return self._with_pause(_do)
 
         def done(r):
-            self._scan_state(False)
-            keep, read = r
-            self.hist.append((list(self.hits), dict(self._prev_vals), dict(self._vals)))
-            self._prev_vals = dict(self._vals)
-            self._vals = read
-            self.hits = keep
-            self.show_hits(size, read)
+            keep, raw_next = r
             sec = time.time() - (self._prog_start or time.time())
+            self._scan_sec = sec
+            self._undo_set()
+            self._prev_vals = {}
+            self._vals = {}
+            self._scan_raw = raw_next        # 下一轮的基准 = 这一轮读到的值
+            self.hits = keep
+            self.page_no = 0
+            self.show_hits(size, None)
+            self._scan_state(False)          # 先更新 hits/hist，再刷新按钮状态
             self.q.put(("prog", 100.0, "再次筛选：剩 %d 个（共 %.1f 秒）"
                         % (len(keep), sec)))
-            self.count.config(text="候选 %d（%.1f 秒）" % (len(keep), sec))
 
         def fail(msg):
             self._scan_state(False)
@@ -10670,7 +12476,8 @@ class App(object):
         self.prog["value"] = 0
         self._prog_start = time.time()
         self._scan_state(True)
-        self.run(job, done, "再次筛选…（已用 0 秒）", on_error=fail)
+        self.run(job, done, "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total),
+                 on_error=fail)
 
     def open_hit(self):
         sel = self.tree.selection()
@@ -11783,18 +13590,27 @@ class App(object):
         self._repad()
 
     def _on_hex_toggle(self):
-        """勾/取消 HEX 时把框里的值换算成另一种进制重新显示。"""
+        """勾/取消 HEX 时把「值」和「至」**两个框**都换算成另一种进制重新显示。
+
+        只换算前面那个框的话，「至」里还是旧进制的数字，看着一样实际差一个进制，
+        反手就被当成另一个数去筛了。
+        """
         if self._is_float():
             return
         size = TYPES.get(self.vtype.get(), 4)
-        txt = self.sval.get().strip()
-        try:
-            v = int(txt, 10 if self.is_hex.get() else 16)
-        except ValueError:
-            v = 0
-        if v >= (1 << (8 * size)):
-            v = 0
-        self.sval.set(hexs(v, size) if self.is_hex.get() else str(v))
+        lim = 1 << (8 * size)
+        now_hex = bool(self.is_hex.get())
+        for var in (self.sval, self.sval2):
+            txt = var.get().strip()
+            if not txt:
+                continue                 # 「至」空着就保持空（不填 0）
+            try:
+                v = int(txt, 10 if now_hex else 16)     # 切换前是另一种进制
+            except ValueError:
+                v = 0
+            if v < 0 or v >= lim:
+                v = 0
+            var.set(hexs(v, size) if now_hex else str(v))
         self._repad()
 
     def _hexvar(self, var, lenfn, hexfn, pad_empty=True, floatfn=lambda: False):
@@ -11881,3 +13697,4 @@ if __name__ == "__main__":
             messagebox.showerror("启动失败", "%s\n\n%s" % (e, traceback.format_exc()))
         except Exception:                         # noqa: BLE001
             pass
+
