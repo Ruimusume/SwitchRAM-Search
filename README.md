@@ -15,6 +15,20 @@
 
 <div align="center"><img src="https://github.com/Ruimusume/SwitchRAM-Search/blob/main/Switch%20RAM%20Search.png?raw=true" /></div>
 
+# 所需库
+反汇编：钩子、金手指指令解读、代码调试显示指令<br>
+``py -3 -m pip install capstone``<br>
+<br>
+汇编：生成 / 写入指令（做钩子要用）<br>
+``py -3 -m pip install keystone-engine``<br>
+<br>
+ASM 更新页<br>
+``py -3 -m pip install cryptography``<br>
+``py -3 -m pip install pycryptodome``<br>
+``py -3 -m pip install zstandard``<br>
+``py -3 -m pip install chardet``<br>
+``py -3 -m pip install nsz``<br>
+
 # 使用方法
 ### Swtich主机
 0.可破解Switch主机；<br>
