@@ -1,23 +1,52 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """NxSearch.pyw —— Switch 内存搜索 / 指针回溯 / 金手指生成（单文件）
 
-实机走 Noexes（TCP 7331）；模拟器走 GDB Stub + 内存镜像直读（eden / yuzu 系）。
-两种后端接口同名（prepare / read / write / read_spans / all_regions / dump_ptr），
-Upper 层（搜索 / 内存 / 监视 / 指针 / 金手指）不区分后端。
+一、后端（两种，接口同名，上层不区分）
+    实机   Nx       Noexes，TCP 7331
+    模拟器 FastNx   GDB Stub 6543 控制面 + ReadProcessMemory 直读宿主镜像
+           GdbNx    兜底：全程走 GDB（慢，但任何 yuzu 系模拟器都能用）
+    连接顺序：FastNx → GdbNx。
+    接口：prepare / read / write / read_spans / all_regions / dump_ptr
+          / main_addr / heap_addr / tid / build_id
 
-为什么是单文件：之前拆成 noexes_link/noexes_dump 两个模块，被清理掉之后就打不开了。
+二、页面
+    搜索数值 · 内存查看 · 监视列表 · 指针扫描 · 读写追踪 · 代码调试 · 金手指 · 关于
 
-大致分工：
-  1. 搜索：QueryMemMulti 枚举真实可读段，段内分段 READ，只找已知数值；
-  2. 指针：0x19 DumpPtr 流式建反向索引 → BFS 追链 → 按当前内存验落地；
-  3. 金手指：链 → Atmosphere 代码（58/78/6x 型），可导出，也能临时写进内存试。
+三、搜索怎么做的
+    1. 范围 → 与真实可读段求交，切成「段内」小块，读的时候永不跨段
+       （实机跨段整次 READ 会失败，之后只能 4 KB 一块地试，很慢）
+    2. 块内比较：1 字节 translate、2 字节拆高低字节、4/8 字节拆字节平面，
+       都是 C 级运算，界面线程不会被逐槽 Python 拖住
+    3. 开扫前抽 8 MB 估命中量：确定上千万条就直接存位图（BitHits，1 bit/槽），
+       地址按「段起点 + 序号 × 步长」现算，一个地址都不存
+    4. 再次搜索：稀疏结果按地址合并窗口读；稠密结果整段重读 + 整块比较，
+       读和算两条线程重叠，整块无命中的段直接跳过
+    5. 内存保护：开扫前按可用内存预估，中途超限就报错，不让程序被撑爆
+    结果存储：位图（稠密，槽数 ÷ 8 字节）或地址数组 + 基准值（稀疏，12 字节/条）
 
-协议全部来自 JNoExsClient v1.1.3 的字节码：
-  READ(6): 地址 long + 长度 int → Result(attached) → 循环[Result + flag(u8) + len(u32)
-           + (flag ? pos(u32)+RLE : 原始)] → 收尾 Result
-  QUERY_MULTI(13): 地址 + 条数 → 每条 28 字节(addr,size,type,perm,Result) → 收尾 Result
-  main/heap: cs=[CODE_STATIC(3) 且 perm==5]；len==1→main=cs[0]；否则 rtld=cs[0], main=cs[1]
+四、其它功能
+    未知初始值：仅模拟器；SnapScan 存整个范围的值，再筛时整块比较
+    指针：dump_ptr 流式建反向索引 → BFS 追链 → 按当前内存验落地
+    金手指：链 → Atmosphere 代码（58/78/6x 型），可导出，也能临时写进内存试；
+            金手指页带逐行解读（含机器码反汇编、走链算地址、按键条件）
+    监视：表达式 / 地址，可锁定（定时重写）、备注，导入导出带备注
+    追踪：观察点（模拟器）记录谁读写了这个地址
+
+五、Noexes 协议要点（来自 JNoExsClient v1.1.3 的字节码）
+    READ(6): 地址 long + 长度 int
+             → Result(attached)
+             → 循环[Result + flag(u8) + len(u32) + (flag ? pos(u32)+RLE : 原始)]
+             → 收尾 Result
+    QUERY_MULTI(13): 地址 + 条数 → 每条 28 字节(addr,size,type,perm,Result)
+                     → 收尾 Result
+    main/heap: cs=[CODE_STATIC(3) 且 perm==5]；len==1 → main=cs[0]；
+               否则 rtld=cs[0]、main=cs[1]
+
+六、为什么是单文件
+    以前拆成 noexes_link / noexes_dump 两个模块，被清理掉之后就打不开了。
+
+依赖：capstone（反汇编）、keystone（汇编）可选；没装只是钩子相关功能不可用。
 """
 
 import bisect
@@ -217,9 +246,126 @@ def scan_build_id(read, start, end, chunk, stop=None, retry_partial=False):
     return ""
 
 
+class ThinScroll(tk.Canvas):
+    """自绘细滚动条：没有箭头，只有一条圆角滑块（竖向/横向都行）。"""
+
+    TROUGH = "#FDE9F0"          # 浅粉槽，跟页签同一色系
+    THUMB = "#FF9CB6"           # 常态滑块：淡粉
+    THUMB_HOVER = "#FF346F"     # 悬停：页签主色
+
+    def __init__(self, parent, orient="vertical", command=None, thickness=10,
+                 **kw):
+        self.orient = orient
+        self._cmd = command
+        self.first, self.last = 0.0, 1.0
+        self._drag = None
+        self._hover = False
+        try:                          # 槽色跟页面底色一致
+            self.TROUGH = (ttk.Style(parent).lookup("TFrame", "background")
+                           or "#f0f0f0")
+        except tk.TclError:
+            pass
+        if orient == "vertical":
+            super().__init__(parent, width=thickness, highlightthickness=0,
+                             borderwidth=0, background=self.TROUGH, **kw)
+        else:
+            super().__init__(parent, height=thickness, highlightthickness=0,
+                             borderwidth=0, background=self.TROUGH, **kw)
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+
+    # ---- 几何
+    def _len(self):
+        return self.winfo_height() if self.orient == "vertical" else self.winfo_width()
+
+    def _thumb(self):
+        L = self._len()
+        if L <= 0:
+            return 0, 0
+        a, b = self.first, self.last
+        x0, x1 = int(a * L), int(b * L)
+        if x1 - x0 < 20:                      # 滑块最短 20 px
+            x1 = min(L, x0 + 20)
+            x0 = max(0, x1 - 20)
+        return x0, x1
+
+    def _draw(self):
+        self.delete("all")
+        L = self._len()
+        if L <= 0:
+            return
+        color = self.THUMB_HOVER if self._hover else self.THUMB
+        if self.last - self.first >= 0.999:    # 不用滚：只留槽
+            return
+        x0, x1 = self._thumb()
+        pad = 2
+        if self.orient == "vertical":
+            w = self.winfo_width()
+            self.create_rectangle(pad, x0 + pad, w - pad, x1 - pad,
+                                  fill=color, outline="")
+        else:
+            h = self.winfo_height()
+            self.create_rectangle(x0 + pad, pad, x1 - pad, h - pad,
+                                  fill=color, outline="")
+
+    # ---- 外部接口（和 ttk.Scrollbar 一样）
+    def set(self, first, last):
+        try:
+            self.first, self.last = float(first), float(last)
+        except (TypeError, ValueError):
+            return
+        self._draw()
+
+    def get(self):
+        return self.first, self.last
+
+    # ---- 鼠标
+    def _pos(self, ev):
+        return ev.y if self.orient == "vertical" else ev.x
+
+    def _press(self, ev):
+        L = self._len()
+        if L <= 0 or not self._cmd:
+            return
+        p = self._pos(ev)
+        x0, x1 = self._thumb()
+        if x0 <= p <= x1:
+            self._drag = (p, self.first)
+        else:
+            self._cmd("scroll", 1 if p > x1 else -1, "pages")
+
+    def _motion(self, ev):
+        if not self._drag or not self._cmd:
+            return
+        L = self._len()
+        p0, f0 = self._drag
+        frac = f0 + (self._pos(ev) - p0) / float(L)
+        self._cmd("moveto", max(0.0, min(1.0, frac)))
+
+    def _release(self, ev=None):
+        self._drag = None
+
+    def _enter(self, ev=None):
+        self._hover = True
+        self._draw()
+
+    def _leave(self, ev=None):
+        self._hover = False
+        self._draw()
+
+
+def thin_sb(parent, orient, command, width=10):
+    """细滚动条：自绘，10 px，无箭头。"""
+    return ThinScroll(parent, orient=orient, command=command, thickness=width)
+
+
 def attach_scroll(wrap, widget):
     """控件靠左撑满、右侧挂一条竖直滚动条（各页表格共用的样板）。"""
-    sb = ttk.Scrollbar(wrap, orient="vertical", command=widget.yview)
+    sb = thin_sb(wrap, "vertical", widget.yview)
     widget.configure(yscrollcommand=sb.set)
     widget.pack(side="left", fill="both", expand=True)
     sb.pack(side="right", fill="y")
@@ -1471,16 +1617,7 @@ class Nx(object):
             window = min(max(span, 0x4000), 4 << 20) if gap <= 0x10000 \
                 else min(max(int(gap) * 16, 2 << 20), 8 << 20)
 
-        # 先按窗口分组
-        groups = []
-        i = 0
-        while i < len(pending):
-            lo = pending[i]
-            j = i + 1
-            while j < len(pending) and pending[j] + size - lo <= window:
-                j += 1
-            groups.append((lo, pending[i:j]))
-            i = j
+        groups = _span_groups(pending, size, window)   # 和 FastNx 共用一份分组
 
         done = [0]
 
@@ -4443,6 +4580,409 @@ class _MsgBox(object):
         return bool(self._dialog(title, message, [("是", True), ("否", False)]))
 
 
+_CHEAT_REGION = {0: "main", 1: "heap", 2: "Alias", 3: "Aslr", 4: "绝对地址"}
+_CHEAT_CMP = {1: ">", 2: ">=", 3: "<", 4: "<=", 5: "==", 6: "!="}
+_CHEAT_OP = {0: "+", 1: "-", 2: "×", 3: "<<", 4: ">>", 5: "&", 6: "|",
+             7: "取反", 8: "^", 9: "="}
+_CHEAT_KEY = {0x1: "A", 0x2: "B", 0x4: "X", 0x8: "Y", 0x10: "左摇杆按下",
+              0x20: "右摇杆按下", 0x40: "L", 0x80: "R", 0x100: "ZL",
+              0x200: "ZR", 0x400: "+", 0x800: "-", 0x1000: "左", 0x2000: "上",
+              0x4000: "右", 0x8000: "下", 0x10000: "左摇杆←", 0x20000: "左摇杆↑",
+              0x40000: "左摇杆→", 0x80000: "左摇杆↓", 0x100000: "右摇杆←",
+              0x200000: "右摇杆↑", 0x400000: "右摇杆→", 0x800000: "右摇杆↓",
+              0x1000000: "SL", 0x2000000: "SR"}
+_CHEAT_SAVE = {0: "恢复寄存器", 1: "保存寄存器", 2: "清除已保存的值", 3: "寄存器清零"}
+_CHEAT_OFFSET = {0: "无偏移", 1: "用偏移寄存器", 2: "固定偏移",
+                 3: "区域基址 + 基址寄存器", 4: "区域基址 + 相对地址",
+                 5: "区域基址 + 相对地址 + 偏移寄存器"}
+
+
+def _cheat_keys(mask):
+    out = [_CHEAT_KEY[b] for b in sorted(_CHEAT_KEY) if mask & b]
+    return "+".join(out) if out else "0x%X" % mask
+
+
+def explain_cheat_line(words, resolver=None, is_code=None, line_addr=None):
+    """一行金手指代码 → 中文说明（Atmosphere 金手指虚拟机格式）。
+
+    words：这一行的 8 位十六进制词（int）。
+    resolver(内存类型, 偏移) → 绝对地址；连着机器时传进来。
+    is_code(绝对地址) → 这个地址是不是代码段；是的话把写入值当指令反汇编。
+    """
+    if not words:
+        return ""
+    w = words[0]
+    t = (w >> 28) & 0xF
+    width = (w >> 24) & 0xF or 4
+    m = (w >> 20) & 0xF
+    r = (w >> 16) & 0xF
+    a40 = ((w & 0xFF) << 32) | (words[1] if len(words) > 1 else 0)
+
+    def abs_of(mm, off):
+        if resolver is None:
+            return None
+        try:
+            return resolver(mm, off)
+        except Exception:                           # noqa: BLE001
+            return None
+
+    def where(mm, off):
+        s2 = "%s+%X" % (_CHEAT_REGION.get(mm, "区域%d" % mm), off)
+        a = abs_of(mm, off)
+        if a:
+            s2 += " = %X" % a
+        return s2
+
+    if t == 0x0:                                    # 静态写入
+        val = words[2] if len(words) > 2 else 0
+        if width == 8 and len(words) > 3:
+            val = (words[2] << 32) | words[3]
+        at = where(m, a40)
+        if r:
+            at += " + R%d" % r
+        tip = ""
+        a = abs_of(m, a40)
+        if a and r == 0 and is_code is not None and width in (4, 8):
+            try:
+                if is_code(a):
+                    lo = (val & 0xFFFFFFFF).to_bytes(4, "little")
+                    tip = "，指令：" + disasm_one(lo).replace("0x", "")
+                    if width == 8:
+                        hi = ((val >> 32) & 0xFFFFFFFF).to_bytes(4, "little")
+                        tip += " / " + disasm_one(hi).replace("0x", "")
+            except Exception:                       # noqa: BLE001
+                tip = ""
+        return "写 %d 字节 [%s] ← %X%s" % (width, at, val, tip)
+
+    if t == 0x1:                                    # 内存条件
+        c = (w >> 16) & 0xF
+        x = (w >> 12) & 0xF
+        rr = (w >> 8) & 0xF
+        val = words[2] if len(words) > 2 else 0
+        at = where(m, a40)
+        if x == 1:
+            at += " + R%d" % rr
+        return "如果 [%s] %s %X → 执行下面，否则跳到 20000000" % (
+            at, _CHEAT_CMP.get(c, "条件%X" % c), val)
+
+    if t == 0x2:                                    # 条件结束 / else
+        return "否则 [else 分支]" if (w >> 24) & 0xF else "条件块结束"
+
+    if t == 0x3:                                    # 循环
+        sub = (w >> 24) & 0xF
+        rr = (w >> 16) & 0xF
+        if sub == 0:
+            cnt = words[1] if len(words) > 1 else 0
+            return "循环 %X 次 [计数器 R%d]" % (cnt, rr)
+        return "循环结尾 [跳回 R%d 的循环开始]" % rr
+
+    if t == 0x4:                                    # 寄存器 = 常数
+        val = ((words[1] << 32) | words[2]) if len(words) > 2 else (
+            words[1] if len(words) > 1 else 0)
+        return "R%d = %X" % (r, val)
+
+    if t == 0x5:                                    # 寄存器 = 内存值
+        mode = (w >> 12) & 0xF
+        if mode == 0:
+            at = where(m, a40)
+        elif mode == 1:
+            at = "R%d+%X" % (r, a40)
+        elif mode == 2:
+            at = "R%d+%X" % ((w >> 8) & 0xF, a40)
+        else:
+            at = "%s+%X + R%d" % (_CHEAT_REGION.get(m, "区域%d" % m), a40,
+                                  (w >> 8) & 0xF)
+        if mode and line_addr:
+            at += " = %X" % line_addr
+        return "R%d = 读 %d 字节 [%s]" % (r, width, at)
+
+    if t == 0x6:                                    # 写进寄存器指向的地址
+        use = (w >> 8) & 0xF
+        o = (w >> 4) & 0xF
+        val = ((words[1] << 32) | words[2]) if len(words) > 2 else 0
+        at = "R%d" % r + ("+R%d" % o if use else "")
+        if line_addr:
+            at += " = %X" % line_addr
+        return "写 %d 字节 [%s] ← %X" % (width, at, val)
+
+    if t == 0x7:                                    # 旧版寄存器运算
+        c = (w >> 12) & 0xF
+        val = words[1] if len(words) > 1 else 0
+        return "R%d = R%d %s %X" % (r, r, _CHEAT_OP.get(c, "运算%d" % c), val)
+
+    if t == 0x8:                                    # 按键条件
+        return "如果按住 %s → 执行下面，否则跳到结束" % _cheat_keys(w & 0x0FFFFFFF)
+
+    if t == 0x9:                                    # 寄存器运算
+        op = (w >> 20) & 0xF
+        s = (w >> 12) & 0xF
+        imm = (w >> 8) & 0xF
+        s2 = (w >> 4) & 0xF
+        if imm:
+            val = words[1] if len(words) > 1 else 0
+            return "R%d = R%d %s %X" % (r, s, _CHEAT_OP.get(op, "运算%d" % op), val)
+        return "R%d = R%d %s R%d" % (r, s, _CHEAT_OP.get(op, "运算%d" % op), s2)
+
+    if t == 0xA:                                    # 把寄存器写进内存
+        s = (w >> 20) & 0xF
+        o = (w >> 8) & 0xF
+        return "写 [%s] ← R%d，%d 字节" % (
+            _CHEAT_OFFSET.get(o, "偏移%d" % o), s, width)
+
+    if t == 0xB:
+        return "保留指令 [0xB]，虚拟机会跳过"
+
+    if t == 0xC:                                    # 扩展指令
+        sub = (w >> 24) & 0xF
+        if sub == 0:                                # C0：寄存器条件
+            s = (w >> 12) & 0xF
+            c = (w >> 16) & 0xF
+            x = (w >> 8) & 0xF
+            nx_ = (w >> 4) & 0xF
+            op = _CHEAT_CMP.get(c, "条件%X" % c)
+            if x == 5:                              # 和另一个寄存器比
+                if nx_ == s:
+                    always = c in (2, 4, 5)         # >= <= == 恒成立
+                    return ("如果 R%d %s R%d [同一个寄存器，恒不成立] → 整段不执行"
+                            "（原指令备份常见这种写法）" % (s, op, nx_)
+                            if not always else
+                            "如果 R%d %s R%d [同一个寄存器，恒成立] → 总是执行"
+                            % (s, op, nx_))
+                return "如果 R%d %s R%d → 执行下面，否则跳到 20000000" % (s, op, nx_)
+            if x == 4:                              # 和立即数比
+                val = words[1] if len(words) > 1 else 0
+                return "如果 R%d %s %X → 执行下面，否则跳到 20000000" % (s, op, val)
+            if x == 2:                              # R + 偏移
+                off = (w & 0xF) << 32 | (words[1] if len(words) > 1 else 0)
+                return "如果 [R%d+%X] %s … → 执行下面，否则跳到 20000000" % (
+                    nx_, off, op)
+            if x == 1:                              # 内存基址 + 偏移寄存器
+                off = (w & 0xF) << 32 | (words[1] if len(words) > 1 else 0)
+                return "如果 [内存+%X+R%d] %s … → 执行下面，否则跳到 20000000" % (
+                    off, nx_, op)
+            off = (w & 0xF) << 32 | (words[1] if len(words) > 1 else 0)
+            return "如果 [内存+%X] %s … → 执行下面，否则跳到 20000000" % (off, op)
+        if sub == 1:
+            x = (w >> 4) & 0xF
+            return _CHEAT_SAVE.get(x, "寄存器保存/恢复")
+        if sub == 2:
+            x = (w >> 20) & 0xF
+            return "多位寄存器 [%s]，掩码 %X" % (
+                _CHEAT_SAVE.get(x, "保存/恢复"), w & 0xFFFF)
+        if sub == 3:
+            return "读写静态寄存器 [C3]"
+        return "扩展指令 [C%X]" % sub
+
+    return "未识别 [%08X]" % w
+
+
+def explain_cheats_text(text, resolver=None, addr_map=None, is_code=None):
+    """整段金手指文本 → [(行号, 原文, 解读)]。
+
+    addr_map: {行号: 地址}，走链算出来的落地地址，有就追加到说明后面。
+    """
+    rows = []
+    for ln, raw in enumerate(text.splitlines(), 1):
+        s = raw.split("#", 1)[0].strip()
+        if not s:
+            continue
+        if (s.startswith("[") and s.endswith("]")) or \
+                (s.startswith("{") and s.endswith("}")):
+            rows.append((ln, s, "金手指标题"))
+            continue
+        words, bad = [], None
+        for p in s.split():
+            if len(p) == 8 and all(ch in "0123456789abcdefABCDEF" for ch in p):
+                words.append(int(p, 16))
+            else:
+                bad = p
+        if bad is not None:
+            rows.append((ln, s, "不是 8 位十六进制：%s" % bad))
+            continue
+        addr = addr_map.get(ln) if addr_map else None
+        rows.append((ln, s, explain_cheat_line(words, resolver, is_code, addr)))
+    return rows
+
+
+def abs_of_words(words, resolver):
+    """这一行代码里能直接算出来的绝对地址（main/heap 偏移）。
+
+    只有 0（静态写入）、1（内存条件）、5 且不带寄存器基址 才有确定的当下地址；
+    其余的（[R15+xx]、循环、按键）要等运行时，这里返回 None。
+    """
+    if not words or resolver is None:
+        return None
+    w = words[0]
+    t = (w >> 28) & 0xF
+    if t not in (0x0, 0x1, 0x5):
+        return None
+    if t == 0x5 and ((w >> 12) & 0xF) != 0:
+        return None
+    off = ((w & 0xFF) << 32) | (words[1] if len(words) > 1 else 0)
+    try:
+        return resolver((w >> 20) & 0xF, off)
+    except Exception:                               # noqa: BLE001
+        return None
+
+
+def trace_cheat_text(text, read, main=0, heap=0):
+    """按当前内存把一条链走一遍，返回 {行号: 该行的地址}。
+
+    第 1 行读指针、中间几行加偏移、最后一行写入：每行都会给出实际地址。
+    读不通就停，后面的行自然没有地址。
+    """
+    toks = []
+    for ln, raw in enumerate(text.splitlines(), 1):
+        s = raw.split("#", 1)[0].strip()
+        if not s or (s.startswith("[") and s.endswith("]")):
+            continue
+        for p in s.split():
+            if len(p) == 8:
+                toks.append((ln, int(p, 16)))
+    regs = [0] * 16
+    out = {}
+
+    def base(mem):
+        return main if mem == 0 else (heap if mem == 1 else 0)
+
+    i = 0
+    n = len(toks)
+    while i < n:
+        ln, w = toks[i]
+        t = w >> 28
+        width = (w >> 24) & 0xF or 4
+        m = (w >> 20) & 0xF
+        r = (w >> 16) & 0xF
+        a40 = ((w & 0xFF) << 32) | (toks[i + 1][1] if i + 1 < n else 0)
+        if t == 0x0:
+            out[ln] = base(m) + regs[r] + a40
+            i += 4 if width == 8 else 3
+        elif t == 0x4:
+            regs[r] = (((toks[i + 1][1] << 32) | toks[i + 2][1])
+                       if i + 2 < n else 0)
+            i += 3
+        elif t == 0x5:
+            mode = (w >> 12) & 0xF
+            if mode == 0:
+                at = base(m) + a40
+            elif mode == 1:
+                at = regs[r] + a40
+            elif mode == 2:
+                at = regs[(w >> 8) & 0xF] + a40
+            else:
+                at = base(m) + regs[(w >> 8) & 0xF] + a40
+            try:
+                data, err = read(at, width)
+            except Exception:                       # noqa: BLE001
+                data, err = b"", 1
+            if err or not data or len(data) < width:
+                break                               # 链在这里断了
+            regs[r] = int.from_bytes(data[:width], "little")
+            out[ln] = at
+            i += 2
+        elif t == 0x6:
+            use = (w >> 8) & 0xF
+            o = (w >> 4) & 0xF
+            out[ln] = regs[r] + (regs[o] if use else 0)
+            i += 3
+        elif t == 0x7:
+            c = (w >> 12) & 0xF
+            val = toks[i + 1][1] if i + 1 < n else 0
+            mask = (1 << (8 * width)) - 1
+            v = {0: regs[r] + val, 1: regs[r] - val, 2: regs[r] * val,
+                 3: regs[r] << (val & 63), 4: regs[r] >> (val & 63)}.get(c)
+            if v is not None:
+                regs[r] = v & mask
+            i += 2
+        elif t == 0x9:
+            op = (w >> 20) & 0xF
+            s = (w >> 12) & 0xF
+            imm = (w >> 8) & 0xF
+            s2 = (w >> 4) & 0xF
+            b = (toks[i + 1][1] if i + 1 < n else 0) if imm else regs[s2]
+            mask = (1 << (8 * width)) - 1
+            v = {0: regs[s] + b, 1: regs[s] - b, 2: regs[s] * b,
+                 3: regs[s] << (b & 63), 4: regs[s] >> (b & 63),
+                 5: regs[s] & b, 6: regs[s] | b, 7: ~regs[s], 8: regs[s] ^ b,
+                 9: b}.get(op)
+            if v is not None:
+                regs[r] = v & mask
+            i += 2 if imm else 1
+        else:
+            i += 1
+    return out
+
+
+class KeyDialog(object):
+    """勾选按键组合 → 返回掩码（0 = 不要按键）；取消返回 None。"""
+
+    KEYS = (("A", 0x1), ("B", 0x2), ("X", 0x4), ("Y", 0x8),
+            ("L", 0x40), ("R", 0x80), ("ZL", 0x100), ("ZR", 0x200),
+            ("+", 0x400), ("-", 0x800),
+            ("左按下", 0x10), ("右按下", 0x20),
+            ("左摇杆←", 0x10000), ("左摇杆↑", 0x20000),
+            ("左摇杆→", 0x40000), ("左摇杆↓", 0x80000),
+            ("右摇杆←", 0x100000), ("右摇杆↑", 0x200000),
+            ("右摇杆→", 0x400000), ("右摇杆↓", 0x800000))
+
+    @staticmethod
+    def label(mask):
+        return "+".join(n for n, b in KeyDialog.KEYS if mask & b)
+
+    def __init__(self, root):
+        self.root = root
+        self.result = None
+        self.vars = {}
+        win = self.win = tk.Toplevel(root)
+        win.title("添加按键")
+        win.transient(root)
+        win.resizable(False, False)
+        f = ttk.Frame(win, padding=(14, 12, 14, 10))
+        f.pack(fill="both", expand=True)
+        for i, (name, bit) in enumerate(self.KEYS):
+            v = tk.BooleanVar(value=False)
+            self.vars[bit] = v
+            ttk.Checkbutton(f, text=name, variable=v).grid(
+                row=i // 4, column=i % 4, sticky="w", padx=(0, 16), pady=3)
+        bar = ttk.Frame(f)
+        bar.grid(row=5, column=0, columnspan=4, sticky="e", pady=(10, 0))
+        ttk.Button(bar, text="取消", width=8,
+                   command=self._cancel).pack(side="right")
+        ttk.Button(bar, text="确定", width=8,
+                   command=self._ok).pack(side="right", padx=(0, 8))
+        win.bind("<Escape>", lambda e: self._cancel())
+        win.protocol("WM_DELETE_WINDOW", self._cancel)
+
+    def _mask(self):
+        m = 0
+        for bit, v in self.vars.items():
+            if v.get():
+                m |= bit
+        return m
+
+    def _ok(self):
+        self.result = self._mask()
+        self.win.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.win.destroy()
+
+    def show(self):
+        self.win.update_idletasks()
+        try:
+            rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+            rw, rh = self.root.winfo_width(), self.root.winfo_height()
+            w, h = self.win.winfo_width(), self.win.winfo_height()
+            self.win.geometry("+%d+%d" % (rx + (rw - w) // 2,
+                                          ry + (rh - h) // 2))
+        except tk.TclError:
+            pass
+        self.win.grab_set()
+        self.win.wait_window()
+        return self.result
+
+
 class CheatDialog(object):
     """「制作金手指」弹窗：名称 / 地址 / 字节 / 数值(HEX) / 寄存器。
 
@@ -5254,9 +5794,12 @@ class App(object):
                      lightcolor=TAB_PINK, darkcolor=TAB_PINK)
         st.configure("Grid.Treeview", rowheight=22, background="#ffffff",
                      fieldbackground="#ffffff", borderwidth=1, relief="solid")
+        # 解读表单独一套：行高比别处矮 2px
+        st.configure("Expl.Treeview", rowheight=17, background="#ffffff",
+                     fieldbackground="#ffffff", borderwidth=1, relief="solid")
         st.configure("Treeview", rowheight=22, background="#ffffff",
                      fieldbackground="#ffffff")
-        for name in ("Treeview", "Grid.Treeview"):
+        for name in ("Treeview", "Grid.Treeview", "Expl.Treeview"):
             st.map(name, background=[("selected", TAB_PINK)],
                    foreground=[("selected", "#ffffff")])
         self.n = None
@@ -5664,23 +6207,25 @@ class App(object):
         wrap = ttk.Frame(f)
         wrap.pack(fill="both", expand=True, pady=(6, 0))
         self._img_on, self._img_off = self._make_check_images()
-        cols = ("refresh", "expr", "addr", "bytes", "type", "val", "hex")
+        cols = ("refresh", "note", "expr", "addr", "bytes", "type", "val", "hex")
         self.watch_tree = ttk.Treeview(wrap, columns=cols, show="tree headings",
                                        style="Grid.Treeview")
         self.watch_tree.heading("#0", text="锁定")
         self.watch_tree.column("#0", width=52, anchor="center", stretch=False)
-        for c, txt, w in (("refresh", "刷新", 56), ("expr", "表达式 / 地址", 205),
-                          ("addr", "当前地址", 108), ("bytes", "字节", 102),
-                          ("type", "类型", 84), ("val", "值", 92),
-                          ("hex", "HEX", 104)):
+        for c, txt, w in (("refresh", "刷新", 56), ("note", "备注", 110),
+                          ("expr", "表达式 / 地址", 205), ("addr", "当前地址", 108),
+                          ("bytes", "字节", 102), ("type", "类型", 84),
+                          ("val", "值", 92), ("hex", "HEX", 104)):
             self.watch_tree.heading(c, text=txt)
-            self.watch_tree.column(c, width=w, anchor="center", stretch=(c == "expr"))
+            self.watch_tree.column(c, width=w, anchor="center",
+                                   stretch=(c == "expr"))
         self.watch_tree.tag_configure("odd", background="#FFF0F3")
         attach_scroll(wrap, self.watch_tree)
 
         self.watch_menu = tk.Menu(self.root, tearoff=0)
         self.watch_menu.add_command(label="跳转到内存查看", command=self.watch_jump)
         self.watch_menu.add_command(label="复制地址", command=self.watch_copy)
+        self.watch_menu.add_command(label="编辑备注…", command=self.watch_edit_note)
         self.watch_menu.add_command(label="计算 heap+ 表达式（当前地址）",
                                     command=self.heap_from_watch)
         self.watch_menu.add_command(label="指针扫描这个地址", command=self.ptr_from_watch)
@@ -7532,7 +8077,7 @@ class App(object):
         body = ttk.Frame(f)
         body.pack(fill="both", expand=True, pady=(6, 0))
 
-        left = ttk.Frame(body, width=356)
+        left = ttk.Frame(body, width=320)
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         self.cheat_tree = ttk.Treeview(left, columns=("name", "n"), show="tree headings",
@@ -7552,16 +8097,72 @@ class App(object):
 
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True, padx=(8, 0))
-        hdr = ttk.Frame(right)
-        hdr.pack(fill="x")
-        ttk.Button(hdr, text="应用修改", command=self.cheat_apply).pack(side="right")
-        ttk.Button(hdr, text="添加金手指",
-                   command=self.cheat_add_from_editor).pack(side="right", padx=(0, 8))
-        wrap = ttk.Frame(right)
-        wrap.pack(fill="both", expand=True, pady=(4, 0))
-        self.cheat_text = tk.Text(wrap, wrap="none", font=("Microsoft YaHei UI", 9),
+        panes = ttk.Frame(right)
+        panes.pack(fill="both", expand=True, pady=(4, 0))
+        panes.rowconfigure(0, weight=1)
+        panes.columnconfigure(0, minsize=270, weight=0)
+        panes.columnconfigure(1, weight=1)
+
+        edit_box = ttk.Frame(panes, width=270)
+        edit_box.grid(row=0, column=0, sticky="nsew")
+        edit_box.grid_propagate(False)
+        edit_head = ttk.Frame(edit_box)
+        edit_head.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Button(edit_head, text="添加金手指",
+                   command=self.cheat_add_from_editor).pack(side="left")
+        b_keys = ttk.Button(edit_head, text="添加按键",
+                            command=self.cheat_keys_apply)
+        b_keys.pack(side="left", padx=(3, 0))
+        Tip(b_keys, "先在代码框里选中几行（不选就是整条），再点这里勾按键组合；"
+                    "确认后会在选中行外包一层 8xxxxxxx … 20000000")
+        ttk.Button(edit_head, text="应用修改",
+                   command=self.cheat_apply).pack(side="left", padx=(3, 0))
+
+        self.cheat_text = tk.Text(edit_box, wrap="none", width=34, height=18,
+                                  font=("Microsoft YaHei UI", 9),
                                   undo=True, borderwidth=1, relief="solid")
-        attach_scroll(wrap, self.cheat_text)
+        vsb_t = thin_sb(edit_box, "vertical", self.cheat_text.yview)
+        hsb_t = self._hsb_t = thin_sb(edit_box, "horizontal",
+                                      self.cheat_text.xview)
+        self.cheat_text.configure(yscrollcommand=vsb_t.set,
+                                  xscrollcommand=self._on_text_xscroll)
+        self.cheat_text.grid(row=1, column=0, sticky="nsew")
+        vsb_t.grid(row=1, column=1, sticky="ns")
+        hsb_t.grid(row=2, column=0, sticky="ew")
+        hsb_t.grid_remove()              # 默认不占位：某行超宽才显示
+        edit_box.rowconfigure(1, weight=1)
+        edit_box.columnconfigure(0, weight=1)
+
+        exp_box = ttk.Frame(panes, width=520)
+        exp_box.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        exp_box.grid_propagate(False)
+        self.c_expl = ttk.Treeview(exp_box, columns=("code", "desc"),
+                                   show="headings", style="Expl.Treeview")
+        self.c_expl.heading("code", text="代码")
+        self.c_expl.column("code", width=270, minwidth=160, anchor="w",
+                           stretch=False)
+        self.c_expl.heading("desc", text="说明")
+        self.c_expl.column("desc", width=1000, minwidth=120, anchor="w",
+                           stretch=False)
+        self.c_expl.tag_configure("odd", background="#FFF0F3")
+        vsb = thin_sb(exp_box, "vertical", self.c_expl.yview)
+        hsb = thin_sb(exp_box, "horizontal", self.c_expl.xview)
+        self.c_expl.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.c_expl.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        self._expl_vsb = vsb
+        exp_box.rowconfigure(0, weight=1)
+        exp_box.columnconfigure(0, weight=1)
+
+        self.c_expl.bind("<<TreeviewSelect>>", self._cheat_expl_selected)
+        self._expl_sel = None
+        self.expl_menu = tk.Menu(self.root, tearoff=0)
+        self.expl_menu.add_command(label="跳转到内存查看", command=self._expl_goto)
+        self.c_expl.bind("<Button-3>", self._expl_popup)
+        self.cheat_text.bind("<KeyRelease>", self._cheat_explain_soon)
+        self.cheat_text.bind("<<Paste>>",
+                             lambda e: self.root.after(30, self._cheat_explain_now))
 
         self.cheat_menu = tk.Menu(self.root, tearoff=0)
         self.cheat_menu.add_command(label="复制代码", command=self.cheat_copy)
@@ -7733,6 +8334,9 @@ class App(object):
         self.cheat_text.delete("1.0", "end")
         self.cheat_text.insert("1.0", "[%s]\n%s" % (c["name"], "\n".join(body)))
         self.cheat_tree.see(str(i))
+        self._cheat_addrs = {}
+        self._cheat_explain_now()
+        self.root.after(60, self._cheat_auto_walk)
 
     @staticmethod
     def _parse_editor(text):
@@ -7755,6 +8359,243 @@ class App(object):
     def _cheat_clear_editor(self):
         """没选中任何条目时，右框什么都不显示。"""
         self.cheat_text.delete("1.0", "end")
+        self._cheat_explain_now()
+
+    def _cheat_resolver(self):
+        """把 main/heap 偏移换成当前游戏的真实地址；没连接就返回 None。"""
+        n = getattr(self, "n", None)
+        if not n:
+            return None
+        main = getattr(n, "main_addr", 0) or 0
+        heap = getattr(n, "heap_addr", 0) or 0
+        if not (main or heap):
+            return None
+
+        def res(mem, off):
+            if mem == 0 and main:
+                return main + off
+            if mem == 1 and heap:
+                return heap + off
+            return None
+        return res
+
+    def _on_text_xscroll(self, first, last):
+        """输入框里真有行超出宽度时才显示下面那条横向滚动条。"""
+        hsb = getattr(self, "_hsb_t", None)
+        if hsb is None:
+            return
+        try:
+            need = float(last) - float(first) < 0.999
+        except (TypeError, ValueError):
+            need = False
+        try:
+            shown = hsb.winfo_ismapped()
+            if need and not shown:
+                hsb.grid()
+            elif not need and shown:
+                hsb.grid_remove()
+        except tk.TclError:
+            pass
+
+    def _align_expl(self):
+        """解读表行高跟输入框一致，并把第 1 行摆到同一条水平线上。"""
+        try:
+            head = self.cheat_text.master.winfo_children()[0]
+            kids = self.c_expl.get_children()
+            if not kids:
+                return
+            d = self.cheat_text.dlineinfo("1.0")
+            if d:                                   # 先按当前字体把行高对齐
+                ttk.Style(self.root).configure("Expl.Treeview",
+                                               rowheight=max(12, d[3]))
+                self.c_expl.update_idletasks()
+            b = self.c_expl.bbox(kids[0])
+            if not b:
+                return
+            pad = max(0, head.winfo_height() + (d[1] if d else 0) - b[1])
+            self.c_expl.grid_configure(pady=(pad, 0))
+            self._expl_vsb.grid_configure(pady=(pad, 0))
+        except (tk.TclError, IndexError, AttributeError):
+            pass
+
+    def _expl_popup(self, ev):
+        iid = self.c_expl.identify_row(ev.y)
+        if not iid:
+            return
+        addr = getattr(self, "_expl_addr", {}).get(iid)
+        self._expl_sel = iid
+        self.expl_menu.entryconfig(0, state="normal" if addr else "disabled")
+        if addr:
+            self.c_expl.selection_set(iid)
+        self.expl_menu.tk_popup(ev.x_root, ev.y_root)
+
+    def _expl_goto(self):
+        addr = getattr(self, "_expl_addr", {}).get(getattr(self, "_expl_sel", None))
+        if not addr:
+            return
+        self.nb.select(self.t_mem)
+        self.goto_addr(addr)
+
+    def _cheat_expl_selected(self, ev=None):
+        """点一行：状态栏显示完整说明（列宽放不下时也能看全）。"""
+        sel = self.c_expl.selection()
+        if not sel:
+            return
+        try:
+            code, desc = self.c_expl.item(sel[0], "values")
+        except (ValueError, tk.TclError):
+            return
+        self.status.config(text="%s → %s" % (code, desc))
+
+    def _cheat_explain_soon(self, ev=None):
+        """打字时延迟 180ms 再刷新，别每个按键都重算。"""
+        self._cheat_addrs = {}
+        try:
+            if getattr(self, "_expl_after", None):
+                self.root.after_cancel(self._expl_after)
+        except (tk.TclError, ValueError):
+            pass
+        self._expl_after = self.root.after(180, self._cheat_explain_now)
+        try:
+            if getattr(self, "_walk_after", None):
+                self.root.after_cancel(self._walk_after)
+        except (tk.TclError, ValueError):
+            pass
+        self._walk_after = self.root.after(260, self._cheat_auto_walk)
+
+    def _cheat_is_code(self, addr):
+        """这个地址是不是代码段（用来决定写入值要不要当指令反汇编）。"""
+        n = getattr(self, "n", None)
+        if not n:
+            return False
+        now = time.time()
+        cache = getattr(self, "_code_cache", None)
+        if cache is None or now - cache[0] > 10:
+            try:
+                cache = (now, [(r.addr, r.end) for r in n.all_regions()
+                               if getattr(r, "perm", 0) & 4])
+            except Exception:                       # noqa: BLE001
+                return False
+            self._code_cache = cache
+        return any(a <= addr < b for a, b in cache[1])
+
+    def cheat_keys_apply(self):
+        """给代码框里选中的几行套「按住组合才生效」；没选就是整条。"""
+        try:
+            name, lines = self._parse_editor(self.cheat_text.get("1.0", "end"))
+        except ValueError as e:
+            self.status.config(text="× " + str(e))
+            return
+        if not lines:
+            self.status.config(text="代码框里还没有内容")
+            return
+        i0, i1 = 0, len(lines) - 1
+        rng = self.cheat_text.tag_ranges("sel")
+        if rng:
+            a = int(str(rng[0]).split(".")[0]) - 2      # 第 1 行是 [名称]
+            b = int(str(rng[1]).split(".")[0]) - 2
+            i0 = max(0, min(a, len(lines) - 1))
+            i1 = max(i0, min(b, len(lines) - 1))
+        mask = KeyDialog(self.root).show()
+        if mask is None:
+            return
+        block = lines[i0:i1 + 1]
+        if block and int(block[0].split()[0], 16) >> 28 == 0x8:
+            block = block[1:]                            # 已有按键条件先剥掉
+        if block and int(block[-1].split()[-1], 16) == 0x20000000:
+            block = block[:-1]
+        if mask:
+            new = (lines[:i0] + ["%08X" % (0x80000000 | mask)] + block
+                   + ["20000000"] + lines[i1 + 1:])
+        else:
+            # 取消：把包住选中范围的那个 8x 和它的 20000000 都删掉
+            new = list(lines)
+            k = i0
+            while k >= 0 and int(new[k].split()[0], 16) >> 28 != 0x8:
+                k -= 1
+            if k >= 0:
+                del new[k]
+                j = k
+                while j < len(new) and int(new[j].split()[-1], 16) != 0x20000000:
+                    j += 1
+                if j < len(new):
+                    del new[j]
+        self._cheat_put_lines(name, new)
+        self.status.config(
+            text=("已套按键 %s，第 %d~%d 行" % (KeyDialog.label(mask), i0 + 1, i1 + 1))
+            if mask else "已去掉按键条件")
+
+    def _cheat_put_lines(self, name, lines):
+        """把改好的代码写回编辑框，有选中条目就一起更新。"""
+        i = self._cheat_pick()
+        if i is not None:
+            self.cheats[i] = {"name": name or self.cheats[i]["name"],
+                              "lines": lines,
+                              "on": self.cheats[i].get("on", False)}
+            self.cheat_sel = i
+            name = self.cheats[i]["name"]
+            self.cheat_render()
+        self.cheat_text.delete("1.0", "end")
+        self.cheat_text.insert("1.0", "[%s]\n%s" % (name or "金手指",
+                                                    "\n".join(lines)))
+        self._cheat_addrs = {}
+        self._cheat_explain_now()
+        self.root.after(60, self._cheat_auto_walk)
+
+    def _cheat_auto_walk(self):
+        """载入一条金手指后，自动按当前内存把链走一遍，把地址补进说明。"""
+        self._cheat_addrs = {}
+        n = getattr(self, "n", None)
+        if not n:
+            return
+        main = getattr(n, "main_addr", 0) or 0
+        heap = getattr(n, "heap_addr", 0) or 0
+        if not (main or heap):
+            return
+        text = self.cheat_text.get("1.0", "end")
+
+        def job():
+            try:
+                return text, trace_cheat_text(text, lambda a, w: n.read(a, w),
+                                              main, heap)
+            except Exception:                       # noqa: BLE001
+                return text, {}
+
+        def done(r):
+            t0, amap = r
+            if self.cheat_text.get("1.0", "end") != t0:
+                return                              # 期间又改了，结果作废
+            self._cheat_addrs = amap or {}
+            self._cheat_explain_now()
+
+        self.run(job, done, None)
+
+    def _cheat_explain_now(self):
+        self._expl_after = None
+        tree = getattr(self, "c_expl", None)
+        if tree is None:
+            return
+        try:
+            text = self.cheat_text.get("1.0", "end")
+        except tk.TclError:
+            return
+        tree.delete(*tree.get_children())
+        self._expl_addr = {}
+        for ln, code, desc in explain_cheats_text(
+                text, self._cheat_resolver(),
+                getattr(self, "_cheat_addrs", None), self._cheat_is_code):
+            iid = str(ln)
+            tree.insert("", "end", iid=iid, values=(code, desc))
+            a = (getattr(self, "_cheat_addrs", None) or {}).get(ln)
+            if a is None:
+                words = [int(p, 16) for p in code.split()
+                         if len(p) == 8 and all(c in "0123456789abcdefABCDEF"
+                                                for c in p)]
+                if words:
+                    a = abs_of_words(words, self._cheat_resolver())
+            if a:
+                self._expl_addr[iid] = a
+        self.root.after_idle(self._align_expl)
 
     def cheat_add_from_editor(self):
         """把右框里手写的内容作为**新的一条**加到左边；加完清空，方便接着写下一条。"""
@@ -7797,6 +8638,7 @@ class App(object):
         self.cheats[i] = {"name": name, "lines": lines}
         self.cheat_sel = i
         self.cheat_render()
+        self._cheat_explain_now()
         self.status.config(text="已更新：%s（%d 行）" % (name, len(lines)))
 
     def cheat_add(self, expr="", size=4, value="", name=""):
@@ -9476,6 +10318,7 @@ class App(object):
                                    tags=("odd",) if i % 2 else (),
                                    image=self._img_on if it.get("lock") else self._img_off,
                                    values=("刷新" if it.get("refresh", True) else "暂停",
+                                           it.get("note") or "-",
                                            it["expr"],
                                            addr_plain(it["addr"]) if it.get("addr")
                                            else (it.get("err") or "-"),
@@ -9491,7 +10334,8 @@ class App(object):
             return
         self.watch.append({"expr": expr, "type": self.w_type.get(), "addr": None,
                            "raw": None, "err": "", "lock": False, "refresh": True,
-                           "defval": None, "defval_text": "", "fixed": False})
+                           "defval": None, "defval_text": "", "fixed": False,
+                           "note": ""})
         self.w_expr.delete(0, "end")
         self.watch_render()
         self.watch_refresh()
@@ -9514,7 +10358,7 @@ class App(object):
         self.watch.append({"expr": expr, "type": type_name or self.w_type.get(),
                            "addr": None, "raw": None, "err": "", "lock": False,
                            "refresh": True, "defval": None, "defval_text": "",
-                           "fixed": False})
+                           "fixed": False, "note": ""})
         self.watch_render()
         self.watch_refresh()
         self.status.config(text="已添加到监视列表：" + expr)
@@ -9534,17 +10378,27 @@ class App(object):
         except (ValueError, IndexError):
             return None
 
+    def _watch_col_key(self, x):
+        """点击的横坐标 → 列名。identify_column 给的是 #N，插入新列会全错位。"""
+        cid = self.watch_tree.identify_column(x)
+        try:
+            n = int(cid[1:]) - 1
+        except (ValueError, TypeError):
+            return ""
+        cols = self.watch_tree["columns"]
+        return cols[n] if 0 <= n < len(cols) else ""
+
     # ---- 单击：锁定 / 刷新 / 类型
     def watch_click(self, ev):
         iid = self.watch_tree.identify_row(ev.y)
-        col = self.watch_tree.identify_column(ev.x)
+        key = self._watch_col_key(ev.x)
         if not iid:
             return
         try:
             it = self.watch[int(iid)]
         except (ValueError, IndexError):
             return
-        if col in ("#0",):
+        if key == "":                        # 树列：锁定开关
             it["lock"] = not it.get("lock")
             if it["lock"]:
                 if it.get("raw"):
@@ -9554,12 +10408,12 @@ class App(object):
                 self.watch_render()
                 self._watch_lock_sync()       # 一条都不锁了就停常驻循环
                 self.status.config(text="%s：解除锁定" % it["expr"])
-        elif col == "#1":                    # 刷新 / 暂停
+        elif key == "refresh":
             it["refresh"] = not it.get("refresh", True)
             self.watch_render()
             if it.get("refresh", True):
                 self.watch_refresh()
-        elif col == "#5":                    # 类型
+        elif key == "type":
             self._ctx_watch = it
             self.watch_type_menu.tk_popup(ev.x_root, ev.y_root)
 
@@ -9576,18 +10430,20 @@ class App(object):
     # ---- 双击：改地址 / 改值
     def watch_dclick(self, ev):
         iid = self.watch_tree.identify_row(ev.y)
-        col = self.watch_tree.identify_column(ev.x)
+        key = self._watch_col_key(ev.x)
         if not iid:
             return
         try:
             it = self.watch[int(iid)]
         except (ValueError, IndexError):
             return
-        if col in ("#2", "#3"):
-            self._watch_edit_expr(it, iid, col)
-        elif col == "#6":
+        if key == "note":
+            self._watch_edit_note(it, iid)
+        elif key in ("expr", "addr"):
+            self._watch_edit_expr(it, iid, key, key == "addr")
+        elif key == "val":
             self._watch_edit_num(it, iid, "val", False)
-        elif col == "#7":
+        elif key == "hex":
             self._watch_edit_num(it, iid, "hex", True)
         else:
             self.watch_jump()
@@ -9610,9 +10466,9 @@ class App(object):
         ent.bind("<FocusOut>", done)
         ent.bind("<Escape>", lambda e: ent.destroy())
 
-    def _watch_edit_expr(self, it, iid, col):
-        # 两列互不影响：#3 改「当下地址」（固定住，不再看表达式）；#2 改表达式（恢复按链解析）
-        is_addr = col == "#3"
+    def _watch_edit_expr(self, it, iid, key, is_addr):
+        # 两列互不影响：addr 改「当下地址」（固定住，不再看表达式）；
+        # expr 改表达式（恢复按链解析）
         start = (addr_plain(it["addr"]) if is_addr and it.get("addr") else
                  ("" if is_addr else it["expr"]))
         var = tk.StringVar(value=start)
@@ -9644,7 +10500,33 @@ class App(object):
             self.watch_render()
             self.watch_refresh()
 
-        self._watch_inline(iid, col, var, commit)
+        self._watch_inline(iid, key, var, commit)
+
+    def _watch_edit_note(self, it, iid):
+        var = tk.StringVar(value=it.get("note", ""))
+
+        def commit():
+            note = var.get().replace("\t", " ").strip()
+            if note == it.get("note", ""):
+                return
+            it["note"] = note
+            self.watch_render()
+            self.status.config(text="备注已保存：" + (note or "（空）"))
+
+        self._watch_inline(iid, "note", var, commit)
+
+    def watch_edit_note(self):
+        """右键「编辑备注」：在选中行上就地编辑。"""
+        it = self._watch_sel()
+        if not it:
+            self.status.config(text="先在监视列表里点一行")
+            return
+        iid = next((str(i) for i, x in enumerate(self.watch) if x is it), "")
+        if not iid:
+            return
+        self.watch_tree.see(iid)
+        self.root.update_idletasks()
+        self._watch_edit_note(it, iid)
 
     def _watch_edit_num(self, it, iid, kind, hexmode):
         if not it.get("addr") and not self.n:
@@ -9983,11 +10865,13 @@ class App(object):
                     typ = CODE_TYPES.get(code, code if code in TYPES else "4 字节")
                     mode = (parts[2] if len(parts) > 2 else "").lower()
                     dflt = parts[3] if len(parts) > 3 else ""
+                    note = parts[4].strip() if len(parts) > 4 else ""
                     self.watch.append({"expr": expr, "type": typ, "addr": None,
                                        "raw": None, "err": "",
                                        "lock": mode in ("lock", "锁定"),
                                        "refresh": mode not in ("hold", "暂停"),
-                                       "defval": None, "defval_text": dflt})
+                                       "defval": None, "defval_text": dflt,
+                                       "note": note})
                     added += 1
         except OSError as e:
             messagebox.showerror("导入", str(e))
@@ -10008,7 +10892,7 @@ class App(object):
         try:
             with open(path, "w", encoding="utf-8") as fp:
                 fp.write("# Switch RAM Search watchlist\n")
-                fp.write("# expr<TAB>type<TAB>mode<TAB>default\n")
+                fp.write("# expr<TAB>type<TAB>mode<TAB>default<TAB>note\n")
                 fp.write("# type: u8/u16/u32/u64/f32/f64   mode: refresh/hold/lock\n")
                 for it in self.watch:
                     dflt = ""
@@ -10021,8 +10905,10 @@ class App(object):
                             dflt = ""
                     mode = "lock" if it.get("lock") else (
                         "refresh" if it.get("refresh", True) else "hold")
-                    fp.write("%s\t%s\t%s\t%s\n"
-                             % (it["expr"], TYPE_CODES.get(it["type"], "u32"), mode, dflt))
+                    note = (it.get("note") or "").replace("\t", " ").replace("\n", " ")
+                    fp.write("%s\t%s\t%s\t%s\t%s\n"
+                             % (it["expr"], TYPE_CODES.get(it["type"], "u32"), mode,
+                                dflt, note.strip()))
         except OSError as e:
             messagebox.showerror("导出", str(e))
             return
@@ -10164,7 +11050,7 @@ class App(object):
                               height=22, width=79, padx=0, pady=0, borderwidth=0,
                               highlightthickness=0)
         self.hexbox.pack(side="left", fill="both")
-        vsb = ttk.Scrollbar(hwrap, orient="vertical", command=self.hexbox.yview)
+        vsb = thin_sb(hwrap, "vertical", self.hexbox.yview)
         self.hexbox.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
         vsb.bind("<ButtonRelease-1>", lambda e: self._sb_release())
@@ -11349,6 +12235,14 @@ class App(object):
             except NxError:
                 pass
 
+    def _begin_scan(self, job, done, busy, fail):
+        """搜索/筛选入口共用：清进度 → 置运行态 → 起线程。"""
+        self.stop = False
+        self.prog["value"] = 0
+        self._prog_start = time.time()
+        self._scan_state(True)
+        self.run(job, done, busy, on_error=fail)
+
     def do_cancel(self):
         """取消当前正在跑的一轮（搜索 / 再次筛选 / 读值），不影响已有结果。"""
         self.stop = True
@@ -11517,11 +12411,7 @@ class App(object):
             self._lock_type(False)
             self.status.config(text="× " + str(msg).splitlines()[0])
 
-        self.stop = False
-        self.prog["value"] = 0
-        self._prog_start = time.time()
-        self._scan_state(True)
-        self.run(job, done, "搜索中…（已用 0 秒）", on_error=fail)
+        self._begin_scan(job, done, "搜索中…（已用 0 秒）", fail)
 
     # ---- 未知初始值：建快照 / 快照筛选
     def _hits_copy(self):
@@ -11648,6 +12538,15 @@ class App(object):
         nb_bases, nb_counts = array("Q"), array("Q")
         ba, bc = nb_bases, nb_counts          # 热循环里的局部引用（少一次属性查找）
         new_vals = array(tc)
+
+        def grow(st, cnt):
+            """命中一段：和上一段接得上就延长，否则新开一段。"""
+            if ba and ba[-1] + bc[-1] * size == st:
+                bc[-1] += cnt
+            else:
+                ba.append(st)
+                bc.append(cnt)
+
         total = snap.nbytes or 1
         done, t_last = 0, 0.0
         GAP, MAXREAD, PAGE = 0x1000, 0x8000, 0x1000
@@ -11713,12 +12612,7 @@ class App(object):
                                 break
                         if found is not None:
                             for a in found:          # 连着的命中会在这里合并成一段
-                                st = s0 + a
-                                if ba and ba[-1] + bc[-1] * size == st:
-                                    bc[-1] += 1
-                                else:
-                                    ba.append(st)
-                                    bc.append(1)
+                                grow(s0 + a, 1)
                                 new_vals.frombytes(mv[a:a + size])
                             continue
                     # 旧值拷成 bytes：bytes 的 memcmp 和 from_bytes 都比 memoryview / bytearray 快得多
@@ -11727,11 +12621,7 @@ class App(object):
                         # 整块一个字节都没变（游戏内存绝大部分是这样）：
                         # memcmp 一下就定结果，不用逐槽按位比
                         if cond == C_SAME:
-                            if ba and ba[-1] + bc[-1] * size == s0:
-                                bc[-1] += n
-                            else:
-                                ba.append(s0)
-                                bc.append(n)
+                            grow(s0, n)
                             new_vals.frombytes(mv)
                         continue
                     if fkind:
@@ -11742,11 +12632,7 @@ class App(object):
                                                value, value2)
                     if mask is None:
                         if flag:                 # 整块全留
-                            if ba and ba[-1] + bc[-1] * size == s0:
-                                bc[-1] += n
-                            else:
-                                ba.append(s0)
-                                bc.append(n)
+                            grow(s0, n)
                             new_vals.frombytes(mv)
                         continue
                     p = 0
@@ -11757,12 +12643,7 @@ class App(object):
                         b_ = mask.find(b"\x00", a)
                         if b_ < 0:
                             b_ = n
-                        st = s0 + a * size
-                        if ba and ba[-1] + bc[-1] * size == st:
-                            bc[-1] += b_ - a
-                        else:
-                            ba.append(st)
-                            bc.append(b_ - a)
+                        grow(s0 + a * size, b_ - a)
                         new_vals.frombytes(mv[a * size:b_ * size])
                         p = b_
                 pos += k
@@ -11808,12 +12689,8 @@ class App(object):
             self._scan_state(False)
             self.status.config(text="× " + str(msg).splitlines()[0])
 
-        self.stop = False
-        self.prog["value"] = 0
-        self._prog_start = time.time()
-        self._scan_state(True)
-        self.run(job, done, "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total),
-                 on_error=fail)
+        self._begin_scan(job, done,
+                         "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total), fail)
 
     def _next_bitmap(self, size, fkind, cond, value, value2):
         """稠密结果的「再次搜索」：整段重读 + 整块比较，结果和旧位图取交集。
@@ -11928,12 +12805,8 @@ class App(object):
             self._scan_state(False)
             self.status.config(text="× " + str(msg).splitlines()[0])
 
-        self.stop = False
-        self.prog["value"] = 0
-        self._prog_start = time.time()
-        self._scan_state(True)
-        self.run(job, done, "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total),
-                 on_error=fail)
+        self._begin_scan(job, done,
+                         "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total), fail)
 
     def _sec_text(self):
         """候选标签后面的「（x.x 秒）」，没有就空；快照模式额外标「快照」。"""
@@ -12472,12 +13345,8 @@ class App(object):
             self._scan_state(False)
             self.status.config(text="× " + str(msg).splitlines()[0])
 
-        self.stop = False
-        self.prog["value"] = 0
-        self._prog_start = time.time()
-        self._scan_state(True)
-        self.run(job, done, "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total),
-                 on_error=fail)
+        self._begin_scan(job, done,
+                         "再次筛选：需重读 %s，秒数会显示在这里…" % mb(total), fail)
 
     def open_hit(self):
         sel = self.tree.selection()
