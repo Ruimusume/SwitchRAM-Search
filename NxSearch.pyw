@@ -3443,6 +3443,32 @@ def _atomic(fn):
     return wrap
 
 
+def alias_heap_span(n):
+    """模拟器的堆窗口：alias 起点 + 逻辑堆长度；没有 alias 时返回 (0, 0)。"""
+    a0 = getattr(n, "alias_addr", 0) or 0
+    a1 = getattr(n, "alias_end", 0) or 0
+    if not (a0 and a1 > a0):
+        return 0, 0
+    h0 = getattr(n, "heap_addr", 0) or 0
+    h1 = getattr(n, "heap_end", 0) or 0
+    size = (h1 - h0) if (h0 and h1 > h0) else 0
+    return a0, (min(a1, a0 + size) if size else a1)
+
+
+def merge_main_span(regs, start, cap=0x20000000, gap=0x10000):
+    """从 start 起，把相邻（间隔 <= gap）的可读段并成一片，最多 cap 字节。"""
+    end = start
+    for r in sorted(regs or (), key=lambda x: x.addr):
+        if not r.readable or r.end <= end:
+            continue
+        if r.addr - end > gap:
+            if r.addr > end:
+                break
+            continue
+        end = r.end
+    return start, min(end, start + cap)
+
+
 def heap_base_of(n):
     """heap+ 的基址：模拟器用 alias 起点（Breeze 的 alias+ 同一个数），实机用堆头。"""
     if not n:
@@ -4066,9 +4092,9 @@ class GdbNx(object):
     def _xlate(self, addr):
         """逻辑堆地址 → alias 窗口地址（只有模拟器才需要）。
 
-        eden 里游戏看到的堆是 0x2109E00000 起（逻辑地址，内存里的指针也存这个），
-        但 GDB/stub 能读的只有 alias 窗口（0x1109E00000 起，同一块内存的镜像）。
-        所以 UI / 搜索结果 / 指针值统一用逻辑地址，只在真正读写那一刻换算。
+        eden 里游戏看到的堆是 0x210A800000 起（逻辑地址，内存里的指针值也是这个），
+        但 GDB/stub 能读的只有 alias 窗口（0x110A800000 起，同一块内存的镜像）。
+        UI / 搜索结果 / 指针值统一用 alias，只有用户填了逻辑地址时才在这里换一次。
         """
         h0 = self.heap_addr or 0
         h1 = self.heap_end or 0
@@ -4137,26 +4163,13 @@ class GdbNx(object):
         lo = self.main_addr
         if not lo:
             return 0, 0
-        hi = lo
-        for r in (self.all_regions() if regs is None else regs):
-            if not r.readable or r.end <= hi:
-                continue
-            if r.addr - hi > 0x10000:
-                if r.addr > hi:
-                    break
-                continue
-            hi = r.end
-        return lo, min(hi, lo + 0x20000000)
+        return merge_main_span(self.all_regions() if regs is None else regs, lo)
 
     def _heap_span(self):
         """指针 dump 要扫的「堆」范围：模拟器用 alias 窗口（真实映射、指针值所在）。"""
-        a0 = getattr(self, "alias_addr", 0) or 0
-        a1 = getattr(self, "alias_end", 0) or 0
-        if a0 and a1 > a0:
-            h0 = self.heap_addr or 0
-            h1 = self.heap_end or 0
-            size = (h1 - h0) if (h0 and h1 > h0) else 0
-            return a0, (min(a1, a0 + size) if size else a1)
+        a0, a1 = alias_heap_span(self)
+        if a0:
+            return a0, a1
         if self.heap_addr and self.heap_end > self.heap_addr:
             return self.heap_addr, self.heap_end
         heap = [(r.addr, r.end) for r in self.all_regions()
@@ -4166,7 +4179,7 @@ class GdbNx(object):
         return min(a for a, _ in heap), max(b for _, b in heap)
 
     def dump_ptr(self, on_block=None, progress=None, stop=None):
-        """0x19 只有 Noexes 有；GDB 后端自己扫一遍（带宽 16 MB/s，所以只扫堆开头）。"""
+        """0x19 只有 Noexes 有；GDB 后端自己扫一遍（带宽 16 MB/s，堆只扫前 512 MB）。"""
         regs = sorted(self.all_regions(), key=lambda r: r.addr)
         mlo, mhi = self._main_span()
         hlo, hhi = self._heap_span()
@@ -5198,7 +5211,7 @@ class FastNx(GdbNx):
         out = []
         hb = self.host_base
         x = self._xlate(addr)            # 逻辑堆 → alias
-        back = x - addr                  # 返回时减掉，调用方拿到的还是逻辑地址
+        back = x - addr                  # 返回时减掉，调用方拿到的还是自己传进来的地址
         p = hb + x                       # 全程用宿主地址算，最后再换算回 guest
         end = p + size
         while p < end:
@@ -8486,8 +8499,8 @@ class App(object):
 
         pager = ttk.Frame(right)
         pager.pack(side="bottom", fill="x", pady=(6, 0))
-        ttk.Button(pager, text="◀ 上一页", command=self.page_prev).pack(side="left")
-        ttk.Button(pager, text="下一页 ▶", command=self.page_next).pack(side="left", padx=4)
+        ttk.Button(pager, text="◀", width=2, command=self.page_prev).pack(side="left")
+        ttk.Button(pager, text="▶", width=2, command=self.page_next).pack(side="left", padx=4)
         self.page_lbl = ttk.Label(pager, text="")
         self.page_lbl.pack(side="left", padx=8)
 
@@ -8504,8 +8517,13 @@ class App(object):
         self.auto = tk.BooleanVar(value=False)
         ttk.Checkbutton(pager, text="自动刷新",
                         variable=self.auto).pack(side="right", padx=(10, 2))
-        self.b_refresh = ttk.Button(pager, text="刷新值", command=self.refresh_vals)
+        self.b_refresh = ttk.Button(pager, text="刷新", width=5, command=self.refresh_vals)
         self.b_refresh.pack(side="right", padx=(10, 0))
+        self.jump_page = ttk.Entry(pager, width=10)
+        self.jump_page.pack(side="right", padx=(8, 2))
+        self.jump_page.bind("<Return>", lambda e: self.page_goto())
+        self.jump_page.bind("<FocusOut>", lambda e: self._sync_page_box())
+        Tip(self.jump_page, "跳转页数")
         Tip(self.b_refresh, "手动刷一次当前页的数值（旧值进「上次值」列）")
 
         # HEX 显示原来单独占一行，把表格往下顶了 20 多 px；改放到按钮行右边
@@ -14270,18 +14288,10 @@ class App(object):
         main = getattr(self.n, "main_addr", 0) if self.n else 0
         if not main:
             return 0, 0
-        end = main
-        for r in sorted(self.regions, key=lambda x: x.addr):
-            if not r.readable or r.end <= end:
-                continue
-            if r.addr - end > 0x10000:
-                if r.addr > end:
-                    break
-                continue
-            end = r.end
-        if end == main:
-            end = min(main + 0x2000000, 0x8000000000)
-        return main, min(end, main + 0x20000000)
+        lo, hi = merge_main_span(self.regions, main)
+        if hi == main:
+            hi = min(main + 0x2000000, 0x8000000000)
+        return main, hi
 
     def refresh_scopes(self):
         """映射变了就刷一下下拉和左侧表（下拉项固定，和 JNoExs 的 RangeType 一致）。"""
@@ -14777,6 +14787,7 @@ class App(object):
         self.tree.delete(*self.tree.get_children())
         self.count.config(text="候选 0")
         self.page_lbl.config(text="第 0 / 0 页")
+        self._sync_page_box()
         self.status.config(text="已重置，后台那一轮已中止")
 
     def do_search(self):
@@ -15325,6 +15336,7 @@ class App(object):
                                               self._sec_text()))
         self.page_lbl.config(text="第 %s / %s 页"
                                   % (fmt_n(self.page_no + 1), fmt_n(total)))
+        self._sync_page_box()
         if vals is None and self.n and rows:
             self.fetch_vals(size, rows)
 
@@ -15337,6 +15349,36 @@ class App(object):
     def page_count(self):
         ps = self._page_size()
         return max(1, (len(self.hits) + ps - 1) // ps)
+
+    def _sync_page_box(self):
+        """跳转框跟着当前页走；正在里面输入时不抢。"""
+        box = getattr(self, "jump_page", None)
+        if box is None:
+            return
+        try:
+            if self.root.focus_get() is box:
+                return
+            box.delete(0, "end")
+            if self.hits:
+                box.insert(0, str(self.page_no + 1))
+        except (tk.TclError, AttributeError):
+            pass
+
+    def page_goto(self):
+        """跳到第 N 页（从 1 算）；填错/超范围就贴到最近的合法页。"""
+        box = getattr(self, "jump_page", None)
+        if box is None or not self.hits:
+            return
+        try:
+            n = int(box.get().strip())
+        except ValueError:
+            self._sync_page_box()
+            return
+        total = self.page_count()
+        self.page_no = min(max(0, n - 1), total - 1)
+        self.show_hits(TYPES[self.vtype.get()])
+        box.delete(0, "end")          # 超范围时立刻回填真实页码（焦点还在框里也要改）
+        box.insert(0, str(self.page_no + 1))
 
     def page_rows(self):
         ps = self._page_size()
@@ -15647,12 +15689,9 @@ class App(object):
 
     def _heap_bounds(self):
         """堆区间：模拟器上用 alias 窗口（那才是真实映射、指针值指向的地方）。"""
-        a0, a1 = self._alias_span()
-        if a0 and a1 > a0:
-            h0 = (getattr(self.n, "heap_addr", 0) if self.n else 0) or 0
-            h1 = (getattr(self.n, "heap_end", 0) if self.n else 0) or 0
-            size = (h1 - h0) if (h0 and h1 > h0) else 0
-            return a0, (min(a1, a0 + size) if size else a1)
+        a0, a1 = alias_heap_span(self.n)
+        if a0:
+            return a0, a1
         h0 = (getattr(self.n, "heap_addr", 0) if self.n else 0) or 0
         h1 = (getattr(self.n, "heap_end", 0) if self.n else 0) or 0
         if h0 and h1 > h0:
@@ -15674,8 +15713,8 @@ class App(object):
     def _mod_expr(self, addr):
         """地址 → heap+偏移 / main+偏移；两边都不在返回 None。
 
-        eden 的命中地址落在 Alias 窗口里，而 heap+ 的偏移是相对「逻辑堆头」算的，
-        所以这里要把 alias 地址换算回堆偏移：offset = addr - alias 起点。
+        eden 的命中地址落在 Alias 窗口里，heap+ 的偏移也按 alias 起点算，
+        所以和 Breeze 的 alias+ 偏移完全一致。
         """
         if not self.n or not addr:
             return None
