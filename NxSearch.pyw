@@ -54,7 +54,7 @@ def disasm_one(raw, addr=0):
     return raw[:4].hex().upper()
 
 APP_NAME = "Switch RAM Search (Noexes / Emu)"
-APP_VER = "1.4.1"
+APP_VER = "1.4.2"
 CHEAT_HOLD_MS = 300     # 勾选后每隔这么久重写一次（锁值）
 WATCH_HOLD_MS = 300     # 监视列表锁定行：每隔这么久重写一次（不依赖「自动刷新」）
 try:
@@ -2283,7 +2283,9 @@ READ_CHUNK = 0x2000000     # 实机一次要 32 MB（服务端 8 KB 流式回；
 # 它没有「每节点候选数」，也没有「末跳单独限制」——hexmaxoff 对每一跳都一样
 PTR_DEPTH, PTR_RANGE = 4, 0x800
 PTR_MAXNODE = 40000
-EMU_OFFSETNUM = True          # 模拟器也用 Offset Num（候选）截断；改 False 就回到 Breeze 的「只按每层节点上限」
+EMU_OFFSETNUM = False         # 模拟器按 Breeze 的语义：不做每节点候选截断，只用「每层节点上限」。
+                              # 以前这里是 True（Offset Num=1），会把正确的路径剪掉——实测同一地址
+                              # 0 条 vs 50 条的差别就是这个开关。
 PTR_NUM = 1                   # 「候选(Offset Num)」输入框的默认值
 PTR_BUDGET, PTR_CHAINS = 120, 50
 TAB_PINK = "#FF346F"            # 选中页签 / 列表选中的主色（统一色系）
@@ -3441,6 +3443,13 @@ def _atomic(fn):
     return wrap
 
 
+def heap_base_of(n):
+    """heap+ 的基址：模拟器用 alias 起点（Breeze 的 alias+ 同一个数），实机用堆头。"""
+    if not n:
+        return 0
+    return getattr(n, "alias_addr", 0) or getattr(n, "heap_addr", 0) or 0
+
+
 class NxError(Exception):
     def __init__(self, msg, rc=None):
         Exception.__init__(self, msg)
@@ -3686,7 +3695,6 @@ class Nx(object):
             raise NxError("RLE 长度不符：%d != %d" % (len(out), n))
         return bytes(out)
 
-    @_atomic
     def read(self, addr, size, strict=False):
         """读 addr 起 size 字节，返回 (data, err)。
 
@@ -3914,7 +3922,7 @@ class GdbNx(object):
     GDB_PORT = 6543
     PACKET = 0x4000          # qSupported 报的 PacketSize=4000（十六进制）= 16 KB
     MAIN_MIN = 0x10000       # 小于 64 KB 的可执行段是 rtld / stub，不算主程序
-    DUMP_HEAP_CAP = 0x10000000   # 抓指针对时堆最多扫前 256 MB（GDB 只有 16 MB/s）
+    DUMP_HEAP_CAP = 0x20000000   # 抓指针对时堆最多扫前 512 MB（eden 堆有 8 GB，全扫索引太大）
 
     is_emu = True            # 模拟器（GDB Stub）。接口名字和 Nx 对齐，但实现完全分开
     kind_name = "模拟器·GDB"
@@ -3928,6 +3936,8 @@ class GdbNx(object):
         self.main_addr = 0
         self.heap_addr = 0
         self.heap_end = 0
+        self.alias_addr = 0          # eden：堆数据实际映射在 alias 窗口（heap 地址读不到）
+        self.alias_end = 0
         self.last_dump_note = ""
         self.tid = 0
         self.pid = 0
@@ -4053,6 +4063,20 @@ class GdbNx(object):
         self.running = True
 
     # ---------- 内存 ----------
+    def _xlate(self, addr):
+        """逻辑堆地址 → alias 窗口地址（只有模拟器才需要）。
+
+        eden 里游戏看到的堆是 0x2109E00000 起（逻辑地址，内存里的指针也存这个），
+        但 GDB/stub 能读的只有 alias 窗口（0x1109E00000 起，同一块内存的镜像）。
+        所以 UI / 搜索结果 / 指针值统一用逻辑地址，只在真正读写那一刻换算。
+        """
+        h0 = self.heap_addr or 0
+        h1 = self.heap_end or 0
+        a0 = self.alias_addr or 0
+        if h0 and h1 > h0 and a0 and h0 <= addr < h1:
+            return addr - (h0 - a0)
+        return addr
+
     def read(self, addr, size, strict=False):
         out = bytearray()
         done = 0
@@ -4069,6 +4093,7 @@ class GdbNx(object):
         return bytes(out), 0
 
     def write(self, addr, data):
+        addr = self._xlate(addr)
         data = bytes(data)
         done = 0
         while done < len(data):
@@ -4100,19 +4125,20 @@ class GdbNx(object):
     # ---------- 写 ----------
     def poke(self, addr, value, size):
         """和 Nx.poke 同名同义（固定宽度写）。"""
+        addr = self._xlate(addr)
         fmt = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}[size]
         self.write(addr, struct.pack(fmt, value & ((1 << (size * 8)) - 1)))
         return 0
 
     rc_text = Nx.rc_text              # 状态码文案两边共用
 
-    def _main_span(self):
+    def _main_span(self, regs=None):
         """main 模块的连续可读范围 (起, 止)：判断「源地址在不在 main 里」用。"""
         lo = self.main_addr
         if not lo:
             return 0, 0
         hi = lo
-        for r in self.all_regions():
+        for r in (self.all_regions() if regs is None else regs):
             if not r.readable or r.end <= hi:
                 continue
             if r.addr - hi > 0x10000:
@@ -4120,9 +4146,17 @@ class GdbNx(object):
                     break
                 continue
             hi = r.end
-        return lo, min(hi, lo + 0x4000000)
+        return lo, min(hi, lo + 0x20000000)
 
     def _heap_span(self):
+        """指针 dump 要扫的「堆」范围：模拟器用 alias 窗口（真实映射、指针值所在）。"""
+        a0 = getattr(self, "alias_addr", 0) or 0
+        a1 = getattr(self, "alias_end", 0) or 0
+        if a0 and a1 > a0:
+            h0 = self.heap_addr or 0
+            h1 = self.heap_end or 0
+            size = (h1 - h0) if (h0 and h1 > h0) else 0
+            return a0, (min(a1, a0 + size) if size else a1)
         if self.heap_addr and self.heap_end > self.heap_addr:
             return self.heap_addr, self.heap_end
         heap = [(r.addr, r.end) for r in self.all_regions()
@@ -4136,8 +4170,8 @@ class GdbNx(object):
         regs = sorted(self.all_regions(), key=lambda r: r.addr)
         mlo, mhi = self._main_span()
         hlo, hhi = self._heap_span()
-        # 模拟器的堆是整块预留的（几 GB，大部分是没写过的 0），GDB 带宽只有
-        # 10~16 MB/s，全扫要几分钟；游戏对象都在低地址那头，所以只扫开头这一段。
+        # 模拟器的堆是一整块 512 MB（大部分是没写过的 0），GDB 兜底时带宽只有
+        # 10~16 MB/s，全扫要几十秒；FastNx 直读则很快，所以上限放到整个堆。
         hend = min(hhi, hlo + self.DUMP_HEAP_CAP) if hhi > hlo else 0
         note = ""
         if hhi > hend:
@@ -4163,16 +4197,20 @@ class GdbNx(object):
 
     @staticmethod
     def _type_of(name):
-        if name == "Code":
+        """映射表里的段名 → 内部类型号。大小写和常见别名都认，不认识的归 Shared。"""
+        n = (name or "").strip().lower()
+        if n in ("code", "r-x", "text"):
             return 0x03
-        if name == "CodeData":
+        if n in ("codedata", "rodata", "code data"):
             return 0x04
-        if name == "Normal":
+        if "heap" in n or n in ("normal", "rw", "data"):
             return 0x05
-        if name == "ThreadLocal":
+        if "thread" in n or n in ("tls", "threadlocal"):
             return 0x0C
-        if name == "Stack":
+        if "stack" in n:
             return 0x13
+        if "code" in n:
+            return 0x04                  # CodeData / ModuleCode 之类
         return 0x06                      # Shared / 其它
 
     def all_regions(self, refresh=False):
@@ -4184,6 +4222,9 @@ class GdbNx(object):
                 continue
             p = (1 if "r" in perm else 0) | (2 if "w" in perm else 0) | (4 if "x" in perm else 0)
             regs.append(Region(a, b - a, self._type_of(name), p))
+        # 注意：不要把这些段换算成「逻辑堆地址」。eden 的同一块内存在 alias 窗口
+        # 里才有映射，而且内存里存的指针值就是 alias 地址（Breeze 的 ptrscan 也是在
+        # alias 地址空间里扫的）。所以这里保持原样，只做排序。
         regs.sort(key=lambda r: r.addr)
         return regs
 
@@ -4196,6 +4237,10 @@ class GdbNx(object):
         m = re.search(r"Process:\s*(?:0x)?([0-9A-Fa-f]+)", text)
         if m:
             self.pid = int(m.group(1), 16)
+        m = re.search(r"Alias:\s*(?:0x)?([0-9A-Fa-f]+)\s*-\s*(?:0x)?([0-9A-Fa-f]+)", text)
+        if m:
+            self.alias_addr = int(m.group(1), 16)
+            self.alias_end = int(m.group(2), 16) + 1
         m = re.search(r"Heap:\s*(?:0x)?([0-9A-Fa-f]+)\s*-\s*(?:0x)?([0-9A-Fa-f]+)", text)
         if m:
             self.heap_addr = int(m.group(1), 16)
@@ -4301,9 +4346,31 @@ class GdbNx(object):
                 self.heap_addr = int(m.group(1), 16)
         diag.append("TID %016X  heap=0x%X" % (self.tid, self.heap_addr))
         regs = self.all_regions()
-        diag.append("枚举到 %d 段映射" % len(regs))
+        self._fix_heap_from_regs(regs)
+        diag.append("枚举到 %d 段映射，heap=0x%X-0x%X"
+                    % (len(regs), self.heap_addr, self.heap_end))
         self._ensure_running()               # 枚举完再放行（枚举过程中模拟器会挂住 CPU）
         return self.pid, regs
+
+    def _fix_heap_from_regs(self, regs):
+        """堆区间只以 `monitor info` 的布局为准（和 Breeze 的 game.heap 完全一致）。
+
+        eden 的 Heap 区间（例如 0x2109E00000-0x2309DFFFFF）在 mappings 里根本不会出现：
+        那块是「逻辑堆」，真正可读的是 Alias 窗口（0x1109E00000 起）。
+        所以绝不能因为「堆头不在任何映射段里」就把它换掉，只在 info 什么都没给时才兜底。
+        """
+        if self.heap_addr and self.heap_end > self.heap_addr:
+            return                              # 有完整区间：直接用
+        rw = [(r.addr, r.end) for r in (regs or [])
+              if r.readable and (r.perm & 3) == 3]
+        if not rw:
+            return
+        a, b = max(rw, key=lambda x: x[1] - x[0])
+        end = b
+        for x, y in sorted(rw):
+            if x <= end < y:
+                end = max(end, y)
+        self.heap_addr, self.heap_end = a, end
 
     def build_id(self, start, end, chunk=0x20000, stop=None):
         """在给定范围里找 GNU build-id note（前 8 字节即可当文件名）"""
@@ -5130,25 +5197,27 @@ class FastNx(GdbNx):
         """
         out = []
         hb = self.host_base
-        p = hb + addr                    # 全程用宿主地址算，最后再换算回 guest
+        x = self._xlate(addr)            # 逻辑堆 → alias
+        back = x - addr                  # 返回时减掉，调用方拿到的还是逻辑地址
+        p = hb + x                       # 全程用宿主地址算，最后再换算回 guest
         end = p + size
         while p < end:
             mbi = MEMORY_BASIC()
             got = k32.VirtualQueryEx(self.hproc, ctypes.c_void_p(p),
                                      ctypes.byref(mbi), ctypes.sizeof(mbi))
             if not got:                    # 查不了就整段交给 RPM / GDB 兜底
-                out.append([p - hb, end - hb])
+                out.append([p - hb - back, end - hb - back])
                 break
             base = mbi.BaseAddress or 0
             b = max(base, p)
             e = min(base + mbi.RegionSize, end)
             if e <= p:
-                out.append([p - hb, end - hb])
+                out.append([p - hb - back, end - hb - back])
                 break
             prot = mbi.Protect & 0xFF
             if (mbi.State == MEM_COMMIT and not (mbi.Protect & PAGE_GUARD)
                     and prot in READABLE_PROTECTS):
-                gb, ge = b - hb, e - hb
+                gb, ge = b - hb - back, e - hb - back
                 if out and out[-1][1] == gb and len(out[-1]) == 2:
                     out[-1][1] = ge        # 连着就并起来，少调几次 RPM
                 else:
@@ -5157,6 +5226,7 @@ class FastNx(GdbNx):
         return [(a, b) for a, b in out if b > a]
 
     def _rpm(self, addr, n):
+        addr = self._xlate(addr)                 # 逻辑堆 → alias，下面全是宿主地址
         if not self.hproc or n <= 0 or addr < 0 or addr + n > self.guest_size:
             return None
         # 每个线程一份可复用缓冲：避免每次 32 MB 重新分配 + 清零
@@ -5181,6 +5251,7 @@ class FastNx(GdbNx):
 
         成功返回 True；读不到 / 参数不合法返回 False，调用方自己二分。
         """
+        addr = self._xlate(addr)
         if not self.hproc or n <= 0 or addr < 0 or addr + n > self.guest_size:
             return False
         try:
@@ -5249,13 +5320,14 @@ class FastNx(GdbNx):
         data = bytes(data)
         if not self.hproc or self._in_code(addr, len(data)):
             return GdbNx.write(self, addr, data)    # 代码：必须走 GDB，否则翻译缓存不刷新
+        x = self._xlate(addr)            # 逻辑堆 → alias（宿主写只用这个）
         off = 0
         while off < len(data):
             part = data[off:off + 0x400000]
             buf = ctypes.create_string_buffer(part, len(part))
             wrote = ctypes.c_size_t()
             ok = k32.WriteProcessMemory(self.hproc,
-                                        ctypes.c_void_p(self.host_base + addr + off),
+                                        ctypes.c_void_p(self.host_base + x + off),
                                         buf, len(part), ctypes.byref(wrote))
             if not ok or wrote.value != len(part):
                 return GdbNx.write(self, addr + off, data[off:])
@@ -5301,6 +5373,7 @@ class FastNx(GdbNx):
             if note:
                 note("等待游戏加载完…（映射 %d 段）" % len(regs))
             time.sleep(0.6)
+        self._fix_heap_from_regs(regs)          # 映射涨完了再校对一次堆头
         self._code = [(r.addr, r.end) for r in regs if r.perm & 4]
         m = self.main_addr
         nxt = [r.addr for r in regs if r.addr > m and (r.perm & 4)]
@@ -5329,8 +5402,8 @@ class FastNx(GdbNx):
     # ---------- 指针对（和 GDB 后端共用 scan_ptr_ranges，只是读得快）
     def dump_ptr(self, on_block=None, progress=None, stop=None):
         regs = sorted(self.all_regions(), key=lambda r: r.addr)
-        mlo, mhi = self.main_addr, self.main_addr + self.main_size
-        hlo, hhi = self.heap_addr, self.heap_end
+        mlo, mhi = self._main_span(regs)   # main 全模块（代码 + rodata/data），和 GDB 后端一致
+        hlo, hhi = self._heap_span()
         mlo, mhi, hlo, hhi, total, rc, note = scan_ptr_ranges(
             self._read_fast, regs, mlo, mhi, hlo, hhi, on_block, progress, stop)
         self.last_dump_note = note
@@ -8359,7 +8432,7 @@ class App(object):
         self.vtype.pack(side="left", padx=4)
         ttk.Label(row2, text="条件").pack(side="left")
         # 宽度要放得下「未知初始值」（5 个汉字≈10 个字符宽）
-        self.cond = ttk.Combobox(row2, values=CONDS, width=13, state="readonly")
+        self.cond = ttk.Combobox(row2, values=CONDS, width=12, state="readonly")
         self.cond.set(C_EQ)
         self.cond.pack(side="left", padx=4)
         self.cond.bind("<<ComboboxSelected>>", lambda e: self.sync_cond())
@@ -8368,7 +8441,7 @@ class App(object):
         self.sval = tk.StringVar()
         self._spad = self._hexvar(self.sval, self._search_len, lambda: self.is_hex.get(),
                                   floatfn=lambda: self._is_float())
-        self.value = ttk.Entry(row2, width=14, textvariable=self.sval)
+        self.value = ttk.Entry(row2, width=17, textvariable=self.sval)
         self.value.pack(side="left", padx=4)
         self.value.bind("<FocusOut>", self._spad)
         self.value.bind("<Return>", self._spad)
@@ -8380,7 +8453,7 @@ class App(object):
         self.sval2 = tk.StringVar()
         self._spad2 = self._hexvar(self.sval2, self._search_len, lambda: self.is_hex.get(),
                                    pad_empty=False)
-        self.value2 = ttk.Entry(row2, width=10, textvariable=self.sval2,
+        self.value2 = ttk.Entry(row2, width=17, textvariable=self.sval2,
                                 state="disabled")
         self.value2.pack(side="left", padx=2)
         self.value2.bind("<FocusOut>", self._spad2)
@@ -8855,15 +8928,6 @@ class App(object):
             return 0
 
     # ---- 计算 heap+ 表达式（选中地址 - heap 头 = heap+偏移）
-    def heap_first(self):
-        """heap 区第一个地址：后端给了就用它，否则取堆段里最小的那个。"""
-        h = getattr(self.n, "heap_addr", 0) if self.n else 0
-        if h:
-            return h
-        hs = [r.addr for r in (self.regions or [])
-              if r.type == 0x05 and r.readable]
-        return min(hs) if hs else 0
-
     def heap_expr(self, addr=None):
         """「计算 heap+ 表达式」窗口：两个地址都能改，结果可复制。"""
         win = tk.Toplevel(self.root)
@@ -10660,7 +10724,7 @@ class App(object):
                         continue
                     writes = cheat_writes(c["lines"], n.read,
                                           getattr(n, "main_addr", 0),
-                                          getattr(n, "heap_addr", 0))
+                                          heap_base_of(n))
                     for addr, size, value in writes:
                         n.write(addr, pack(value, size))
             except (NxError, OSError, ValueError):
@@ -10710,7 +10774,7 @@ class App(object):
             def job():
                 return _cheat_apply(self.n, c["lines"],
                                     getattr(self.n, "main_addr", 0),
-                                    getattr(self.n, "heap_addr", 0))
+                                    heap_base_of(self.n))
 
             def done(r):
                 saved, writes = r
@@ -10776,7 +10840,7 @@ class App(object):
         if not n:
             return None
         main = getattr(n, "main_addr", 0) or 0
-        heap = getattr(n, "heap_addr", 0) or 0
+        heap = heap_base_of(n)
         if not (main or heap):
             return None
 
@@ -10958,7 +11022,7 @@ class App(object):
         if not n:
             return
         main = getattr(n, "main_addr", 0) or 0
-        heap = getattr(n, "heap_addr", 0) or 0
+        heap = heap_base_of(n)
         if not (main or heap):
             return
         text = self.cheat_text.get("1.0", "end")
@@ -11166,8 +11230,11 @@ class App(object):
         """绝对地址 → main+偏移 / heap+偏移；不在模块里返回 None。"""
         if not self.n or not addr:
             return None
+        xl = getattr(self.n, "_xlate", None)   # 逻辑堆地址也认（先换成 alias）
+        if callable(xl):
+            addr = xl(addr)
         m = getattr(self.n, "main_addr", 0)
-        h = getattr(self.n, "heap_addr", 0)
+        h0, h1 = self._heap_bounds()          # 模拟器上就是 alias 窗口
         if m and m <= addr:
             end = m
             for r in sorted(self.regions, key=lambda r: r.addr):
@@ -11175,8 +11242,8 @@ class App(object):
                     end = max(end, r.end)
             if addr < end:
                 return "main+%X" % (addr - m)
-        if h and h <= addr:
-            return "heap+%X" % (addr - h)
+        if h0 and h0 <= addr < h1:
+            return "heap+%X" % (addr - h0)
         return None
 
     def _cheat_from_addr(self, addr, size, raw=None):
@@ -11420,7 +11487,11 @@ class App(object):
             raise ValueError("「%s」不是合法数字：%s" % (name, s))
 
     def ptr_params(self):
-        p = {"target": self._ptr_rd(self.p_target, "地址", 16),
+        tgt = self._ptr_rd(self.p_target, "地址", 16)
+        xl = getattr(self.n, "_xlate", None)   # 填的是逻辑堆地址就换成 alias
+        if callable(xl):
+            tgt = xl(tgt)
+        p = {"target": tgt,
              "depth": self._ptr_rd(self.p_depth, "层数", 10),
              "range": self._ptr_rd(self.p_range, "范围", 16),
              "num": self._ptr_rd(self.p_num, "候选", 10),
@@ -11470,6 +11541,9 @@ class App(object):
         self.ptr_focus(a)
 
     def ptr_focus(self, addr):
+        xl = getattr(self.n, "_xlate", None)   # 统一显示 alias 地址（和 Breeze 一致）
+        if callable(xl):
+            addr = xl(addr)
         self.p_target.delete(0, "end")
         self.p_target.insert(0, addr_plain(addr))
         self.nb.select(self.t_ptr)
@@ -14078,7 +14152,7 @@ class App(object):
         self.info.config(text="%sTID: %016X    main: 0x%X    heap: 0x%X"
                               % ("[%s] " % kind if emu and kind else ("[模拟器] " if emu else ""),
                                  getattr(self.n, "tid", 0),
-                                 self.n.main_addr, self.n.heap_addr))
+                                 self.n.main_addr, heap_base_of(self.n)))
         self.refresh_scopes()
         self.scope.set(SC_ALL)
         self.on_scope()
@@ -14096,8 +14170,9 @@ class App(object):
             self._bid_done(bid)
         self._refresh_tab_state()      # Watch 页签：模拟器才能点
         self._memmap_btn_state()       # 刷新按钮：只有模拟器可点
-        if emu:
-            self.root.after(2500, self._memmap_auto_refresh)   # 游戏还在加载，稍后再刷几次
+        if emu and getattr(self.n, "main_addr", 0):
+            # 游戏已经加载完才需要校对映射；加载中就刷会把 stub 顶住
+            self.root.after(4000, self._memmap_auto_refresh, 2)
 
     def _attach_fail(self, msg):
         self.status.config(text="× " + msg.splitlines()[0])
@@ -14206,7 +14281,7 @@ class App(object):
             end = r.end
         if end == main:
             end = min(main + 0x2000000, 0x8000000000)
-        return main, min(end, main + 0x4000000)
+        return main, min(end, main + 0x20000000)
 
     def refresh_scopes(self):
         """映射变了就刷一下下拉和左侧表（下拉项固定，和 JNoExs 的 RangeType 一致）。"""
@@ -14269,9 +14344,13 @@ class App(object):
 
         self.run(job, done, None if quiet else "刷新映射…", on_error=fail)
 
-    def _memmap_auto_refresh(self, left=6, stable=0):
-        """刚连上时游戏还在加载（着色器、模块），隔几秒自动再刷几次；两次不变就停。"""
-        if not self.n:
+    def _memmap_auto_refresh(self, left=2, stable=0):
+        """连上后校对一两次映射；游戏还在加载（没 main）就别去打扰 stub。"""
+        if not self.n or left <= 0:
+            self._memmap_resume()
+            return
+        if not getattr(self.n, "main_addr", 0):
+            self._memmap_resume()
             return
         before = len(self.regions or [])
         self.memmap_refresh(quiet=True)
@@ -14282,8 +14361,8 @@ class App(object):
                 return
             after = len(self.regions or [])
             s = stable + 1 if after == before else 0
-            if s < 2:                     # 还在长就继续刷，稳定两轮就收手
-                self.root.after(3000, lambda: self._memmap_auto_refresh(left - 1, s))
+            if s < 1:                     # 映射还在长就再刷一轮，稳定就收手
+                self.root.after(5000, lambda: self._memmap_auto_refresh(left - 1, s))
             else:
                 self._memmap_resume()
 
@@ -14444,6 +14523,10 @@ class App(object):
                 self.lo.insert(0, "0x%X" % min(a for a, _ in ws))
                 self.hi.delete(0, "end")
                 self.hi.insert(0, "0x%X" % max(b for _, b in ws))
+                # 顺手把「这次到底扫了多少」说清楚：段数 + 总字节
+                self.status.config(text="范围 %s：%d 段，共 %s"
+                                        % (sc, len(ws),
+                                           mb(sum(b - a for a, b in ws))))
         elif sc == SC_RANGE:
             rng = self._picked or self.main_range()
             if rng and rng[0]:
@@ -14555,19 +14638,14 @@ class App(object):
     def scope_windows(self):
         sc = self.scope.get()
         if getattr(self, "_emu", False) and self.n and sc != SC_RANGE:
-            hlo = getattr(self.n, "heap_addr", 0) or 0
-            hhi = getattr(self.n, "heap_end", 0) or 0
             rw = [(r.addr, r.end) for r in self.regions
                   if r.readable and (r.perm & 3) == 3]
             rd = [(r.addr, r.end) for r in self.regions if r.readable]
-            if sc == SC_HEAP and hlo and hhi:
-                return merge_ranges([(max(a, hlo), min(b, hhi)) for a, b in rw
-                                     if b > hlo and a < hhi])
+            heap = self._heap_windows()
+            if sc == SC_HEAP:
+                return merge_ranges(heap)
             if sc == SC_MAINHEAP:
-                wins = rw
-                if hlo and hhi:
-                    wins = [(max(a, hlo), min(b, hhi)) for a, b in rw
-                            if b > hlo and a < hhi]
+                wins = list(heap)
                 lo, hi = self.main_range()
                 if lo:
                     # main 取「main_range 里真实映射到的可读段」（代码 + 数据都要）：
@@ -15524,27 +15602,84 @@ class App(object):
     def _redraw_rows(self):
         self._refresh_rows(TYPES[self.vtype.get()])
 
+    def _alias_span(self):
+        """eden 的 alias 窗口 [起, 止)：堆数据真正映射在这里（heap 地址读不到）。"""
+        a0 = (getattr(self.n, "alias_addr", 0) if self.n else 0) or 0
+        a1 = (getattr(self.n, "alias_end", 0) if self.n else 0) or 0
+        return (a0, a1) if a0 and a1 > a0 else (0, 0)
+
+    def _heap_windows(self):
+        """堆的「可读窗口」—— 搜索用的范围。
+
+        模拟器（eden）的实际情况：`monitor info` 报的 Heap 区间是逻辑地址，
+        mappings 里根本没有；真正可读的是 Alias 窗口里的 Normal 段。
+        所以按优先级取：
+          1. Heap 区间 ∩ 可读写段
+          2. Alias 区间 ∩ 可读写段      ← eden 的堆数据在这
+          3. 映射表里标成堆类型（0x05）的可读写段
+          4. 都没有时：连续的大块可读写段（≥ 64 MB）
+          5. 再不行才退回「全部可读写」
+        """
+        hlo = (getattr(self.n, "heap_addr", 0) if self.n else 0) or 0
+        hhi = (getattr(self.n, "heap_end", 0) if self.n else 0) or 0
+        a0, a1 = self._alias_span()
+        key = (id(self.regions), len(self.regions or ()), hlo, hhi, a0, a1)
+        if getattr(self, "_hw_key", None) == key:
+            return self._hw_cache
+        rw = [(r.addr, r.end) for r in (self.regions or [])
+              if r.readable and (r.perm & 3) == 3]
+        heap = []
+        if a0 and a1:                      # 模拟器：堆就在 alias 窗口里
+            heap += [(max(x, a0), min(y, a1)) for x, y in rw if y > a0 and x < a1]
+            hlo = hhi = 0                  # 逻辑堆是同一块内存的不可读镜像，别重复扫
+        heap += [(max(a, hlo), min(b, hhi)) for a, b in rw
+                 if hlo and hhi and b > hlo and a < hhi]
+        heap += [(r.addr, r.end) for r in (self.regions or [])
+                 if r.type == 0x05 and r.readable and (r.perm & 3) == 3]
+        if not heap:
+            heap = [(r.addr, r.end) for r in (self.regions or [])
+                    if r.readable and (r.perm & 3) == 3 and r.size >= (64 << 20)]
+        if not heap:
+            heap = rw
+        wins = merge_ranges(heap)
+        self._hw_cache, self._hw_key = wins, key
+        return wins
+
     def _heap_bounds(self):
-        """heap 的 [头, 尾)：后端给了 heap_end 就用，否则从映射表里取包住堆头的那一段。"""
+        """堆区间：模拟器上用 alias 窗口（那才是真实映射、指针值指向的地方）。"""
+        a0, a1 = self._alias_span()
+        if a0 and a1 > a0:
+            h0 = (getattr(self.n, "heap_addr", 0) if self.n else 0) or 0
+            h1 = (getattr(self.n, "heap_end", 0) if self.n else 0) or 0
+            size = (h1 - h0) if (h0 and h1 > h0) else 0
+            return a0, (min(a1, a0 + size) if size else a1)
         h0 = (getattr(self.n, "heap_addr", 0) if self.n else 0) or 0
         h1 = (getattr(self.n, "heap_end", 0) if self.n else 0) or 0
         if h0 and h1 > h0:
             return h0, h1
-        if not h0:
-            h0 = self.heap_first()
-            if not h0:
-                return 0, 0
-        end = h0
-        for r in sorted(self.regions or [], key=lambda r: r.addr):
-            if r.addr <= end < r.end:
-                end = max(end, r.end)
-        return h0, end if end > h0 else h0
+        ws = self._heap_windows()
+        if not ws:
+            return 0, 0
+        return min(a for a, _ in ws), max(b for _, b in ws)
+
+    def _heap_base(self):
+        """heap+ 偏移的基准：模拟器是 alias 起点（Breeze 的 alias+ 同一个数），实机是堆头。"""
+        lo, hi = self._heap_bounds()
+        return lo if lo else 0
+
+    def heap_first(self):
+        """heap 区第一个地址（兼容老调用）：统一走 _heap_base()。"""
+        return self._heap_base()
 
     def _mod_expr(self, addr):
-        """地址 → heap+偏移 / main+偏移（都带上下界）；两边都不在返回 None。"""
+        """地址 → heap+偏移 / main+偏移；两边都不在返回 None。
+
+        eden 的命中地址落在 Alias 窗口里，而 heap+ 的偏移是相对「逻辑堆头」算的，
+        所以这里要把 alias 地址换算回堆偏移：offset = addr - alias 起点。
+        """
         if not self.n or not addr:
             return None
-        h0, h1 = self._heap_bounds()
+        h0, h1 = self._heap_bounds()          # 模拟器上就是 alias 窗口
         if h0 and h0 <= addr < h1:
             return "heap+%X" % (addr - h0)
         m0, m1 = self.main_range()
@@ -15862,7 +15997,7 @@ class App(object):
         syms = {}
         if self.n:
             syms["main"] = getattr(self.n, "main_addr", 0) or 0
-            syms["heap"] = getattr(self.n, "heap_addr", 0) or 0
+            syms["heap"] = heap_base_of(self.n)
         if not syms.get("main"):
             raise ValueError("还不知道 main 地址（先连接 / 点「枚举映射」）")
 

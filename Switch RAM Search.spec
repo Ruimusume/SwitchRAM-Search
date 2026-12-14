@@ -15,7 +15,7 @@ from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo, StringFileInfo, StringStruct, StringTable,
     VarFileInfo, VarStruct, VSVersionInfo)
 
-APP_VER = "1.4.1"
+APP_VER = "1.4.2"
 NAME = "Switch RAM Search v%s" % APP_VER
 VER_TUPLE = tuple(int(x) for x in APP_VER.split(".")) + (0,)
 
