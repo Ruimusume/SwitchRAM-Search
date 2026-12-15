@@ -29,6 +29,9 @@ ASM 更新页<br>
 ``py -3 -m pip install zstandard``<br>
 ``py -3 -m pip install chardet``<br>
 ``py -3 -m pip install nsz``<br>
+<br>
+UI相关
+``pip install Pillow``<br>
 
 # 使用方法
 ### Swtich主机
