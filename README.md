@@ -1,6 +1,8 @@
 # Switch RAM Search (Noexes / Emu)
 ![DeviceTag](https://img.shields.io/badge/Device-Switch-red.svg) [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/) ![License](https://img.shields.io/badge/License-GPLv3-blue.svg) ![Github latest downloads](https://img.shields.io/github/downloads/Ruimusume/SwitchRAM-Search/total.svg)<br>
 
+**同系列软件：[Switch Cheats Table（Noexes/sys-botbase/Emu）](https://github.com/Ruimusume/SwitchCheats-Table)**
+
 用 Python + tkinter 写的 Windows 客户端；<br>
 通过 **[Noexes](https://github.com/tomvita/Noexes)** 的 TCP 端口直连 Switch，同时也支持模拟器GDB方式直连；<br>
 在 PC 上完成「数值搜索 → 找指针 → 生成金手指」这一整套流程，交互尽量贴近 [Cheat Engine](https://github.com/cheat-engine/cheat-engine/) / Breeze Studio；<br>
