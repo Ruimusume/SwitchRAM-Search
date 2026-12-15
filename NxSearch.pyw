@@ -2357,18 +2357,19 @@ def hex_head(base=0, big=False):
     return "ADDR".ljust(ADDR_W) + "  " + cols + "   ASCII"
 
 
-# build-id note 的固定头（namesz=4、descsz=0x14、type=3、name="GNU\\0"）
-BID_PAT = b"\x04\x00\x00\x00\x14\x00\x00\x00\x03\x00\x00\x00GNU\x00"
+# GNU build-id note 的骨架（namesz=4、type=3、name="GNU\0"）；描述长度从头部读，
+# eden 内存里是 0x10 字节，常见的 ELF 是 0x14 字节，不能写死。
+BID_RE = re.compile(rb"\x04\x00\x00\x00(.{4})\x03\x00\x00\x00GNU\x00", re.S)
 
 
 def scan_build_id(read, start, end, chunk, stop=None, retry_partial=False):
-    """在 [start, end) 里找 GNU build-id note，返回 40 位十六进制；找不到返回 ""。
+    """在 [start, end) 里找 GNU build-id note，返回十六进制；找不到返回 ""。
 
-    note 头后面紧跟 20 字节就是 build id —— 和 Atmosphere 拼 cheats/<bid>.txt 用的是同一个值。
+    前 16 位（8 字节）就是 Atmosphere 拼 cheats/<bid>.txt 用的那个值。
     retry_partial=True：读失败时把「失败点之前读到的有效字节」接着往下扫（实机 READ 的语义），
     否则直接跳到下一块。
     """
-    keep = len(BID_PAT) + 20 - 1
+    keep = 128
     addr, tail = start, b""
     while addr < end:
         if stop and stop():
@@ -2377,13 +2378,13 @@ def scan_build_id(read, start, end, chunk, stop=None, retry_partial=False):
         data, err = read(addr, n)
         data = data or b""
         buf = tail + data
-        i = buf.find(BID_PAT)
-        while i >= 0:
-            if i + len(BID_PAT) + 20 <= len(buf):
-                bid = buf[i + len(BID_PAT):i + len(BID_PAT) + 20]
-                if any(bid):
-                    return bid.hex().upper()
-            i = buf.find(BID_PAT, i + 1)
+        for mt in BID_RE.finditer(buf):
+            size = int.from_bytes(mt.group(1), "little")
+            if not (0 < size <= 64) or mt.end() + size > len(buf):
+                continue          # 描述跨块：tail 会把它带进下一轮再匹配
+            bid = buf[mt.end():mt.end() + size]
+            if any(bid):
+                return bid.hex().upper()
         if retry_partial and err:          # 读失败：出错前读到的那段已经扫过，接着往下走
             addr += len(data) if data else n
             tail = b""
@@ -10358,9 +10359,27 @@ class App(object):
         link(row2, "露易娘 Ruimusume", "https://github.com/Ruimusume").pack(side="left")
 
     def _about_pic(self, path, want=170):
-        """读图片并缩到 want 左右（Tk 只能整数倍缩小，图本身就是透明底的，不用裁）。"""
+        """读图片并平滑缩到 want 左右（有 Pillow 走 LANCZOS，没有就退回 Tk 整数缩小）。"""
         if not os.path.exists(path):
             return None
+        try:
+            from PIL import Image, ImageTk
+        except ImportError:
+            Image = None
+        if Image is not None:
+            try:
+                im = Image.open(path)
+                im.load()
+                w, h = im.size
+                side = min(w, h)
+                if side > want:
+                    k = want / float(side)
+                    im = im.resize((max(1, int(round(w * k))),
+                                    max(1, int(round(h * k)))),
+                                   Image.LANCZOS)
+                return ImageTk.PhotoImage(im)
+            except (OSError, ValueError):
+                pass                       # 解不了就当没装，走下面的兜底
         try:
             img = tk.PhotoImage(file=path)
         except tk.TclError:
@@ -14186,6 +14205,9 @@ class App(object):
         bid = getattr(self.n, "bid", "")      # 后端能直接给就不用扫；没有就等用到时（金手指页/导出）再读
         if bid:
             self._bid_done(bid)
+        elif emu and getattr(self.n, "main_addr", 0) \
+                and not getattr(self, "_bid_busy", False):
+            self.root.after(600, self._bid_scan)   # 模拟器扫描秒出，连上就补一次
         self._refresh_tab_state()      # Watch 页签：模拟器才能点
         self._memmap_btn_state()       # 刷新按钮：只有模拟器可点
         if emu and getattr(self.n, "main_addr", 0):
