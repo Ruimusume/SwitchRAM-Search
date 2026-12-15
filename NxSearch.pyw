@@ -2192,7 +2192,8 @@ if getattr(sys, "frozen", False):      # 打包成 exe 后：配置/历史放在
     HERE = os.path.dirname(os.path.abspath(sys.executable))
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
-CONF = os.path.join(HERE, "config.json")
+CONF = os.path.join(HERE, "SwitchRAMSearch.json")
+CONF_OLD = os.path.join(HERE, "config.json")     # 旧文件名，只在第一次迁移时读
 
 
 def resource_path(rel):
@@ -2632,12 +2633,19 @@ class PtrExpr(object):
 
 
 def load_conf():
-    try:
-        with open(CONF, encoding="utf-8") as fp:
-            d = json.load(fp)
-            return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    """读配置；新文件名没有而旧的 config.json 在，就读旧的并迁到新名字。"""
+    for path in (CONF, CONF_OLD):
+        try:
+            with open(path, encoding="utf-8") as fp:
+                d = json.load(fp)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        if path != CONF:
+            save_conf(d)              # 一次性迁移，之后只认新文件
+        return d
+    return {}
 
 
 def save_conf(d):
