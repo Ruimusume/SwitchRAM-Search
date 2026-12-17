@@ -54,7 +54,7 @@ def disasm_one(raw, addr=0):
     return raw[:4].hex().upper()
 
 APP_NAME = "Switch RAM Search (Noexes / Emu)"
-APP_VER = "1.4.2"
+APP_VER = "1.4.3"
 CHEAT_HOLD_MS = 300     # 勾选后每隔这么久重写一次（锁值）
 WATCH_HOLD_MS = 300     # 监视列表锁定行：每隔这么久重写一次（不依赖「自动刷新」）
 try:
@@ -3452,14 +3452,27 @@ def _atomic(fn):
     return wrap
 
 
+def _heap_is_direct(n):
+    """模拟器的 Heap 区间是不是直接映射可读（Lichii 是；eden 是逻辑堆，不是）。"""
+    hd = getattr(n, "_heap_direct", None)
+    if callable(hd):
+        try:
+            return bool(hd())
+        except Exception:               # noqa: BLE001
+            return False
+    return False
+
+
 def alias_heap_span(n):
-    """模拟器的堆窗口：alias 起点 + 逻辑堆长度；没有 alias 时返回 (0, 0)。"""
+    """模拟器的堆窗口：Heap 直接映射时用 Heap，否则用 alias 起点 + 逻辑堆长度。"""
+    h0 = getattr(n, "heap_addr", 0) or 0
+    h1 = getattr(n, "heap_end", 0) or 0
+    if _heap_is_direct(n) and h0 and h1 > h0:
+        return h0, h1
     a0 = getattr(n, "alias_addr", 0) or 0
     a1 = getattr(n, "alias_end", 0) or 0
     if not (a0 and a1 > a0):
         return 0, 0
-    h0 = getattr(n, "heap_addr", 0) or 0
-    h1 = getattr(n, "heap_end", 0) or 0
     size = (h1 - h0) if (h0 and h1 > h0) else 0
     return a0, (min(a1, a0 + size) if size else a1)
 
@@ -3479,9 +3492,11 @@ def merge_main_span(regs, start, cap=0x20000000, gap=0x10000):
 
 
 def heap_base_of(n):
-    """heap+ 的基址：模拟器用 alias 起点（Breeze 的 alias+ 同一个数），实机用堆头。"""
+    """heap+ 的基址：Heap 直接映射时用堆头，否则用 alias 起点（eden）；实机用堆头。"""
     if not n:
         return 0
+    if _heap_is_direct(n):
+        return getattr(n, "heap_addr", 0) or 0
     return getattr(n, "alias_addr", 0) or getattr(n, "heap_addr", 0) or 0
 
 
@@ -3956,7 +3971,6 @@ class GdbNx(object):
 
     GDB_PORT = 6543
     PACKET = 0x4000          # qSupported 报的 PacketSize=4000（十六进制）= 16 KB
-    MAIN_MIN = 0x10000       # 小于 64 KB 的可执行段是 rtld / stub，不算主程序
     DUMP_HEAP_CAP = 0x20000000   # 抓指针对时堆最多扫前 512 MB（eden 堆有 8 GB，全扫索引太大）
 
     is_emu = True            # 模拟器（GDB Stub）。接口名字和 Nx 对齐，但实现完全分开
@@ -3973,6 +3987,7 @@ class GdbNx(object):
         self.heap_end = 0
         self.alias_addr = 0          # eden：堆数据实际映射在 alias 窗口（heap 地址读不到）
         self.alias_end = 0
+        self._heap_direct_cache = None
         self.last_dump_note = ""
         self.tid = 0
         self.pid = 0
@@ -3993,6 +4008,12 @@ class GdbNx(object):
         self._pending = []
         self._watch_stop = threading.Event()
         self._watch_thread = None
+        self._alive = True
+        self._resume_stop = threading.Event()
+        self._resume_thread = None
+        self._breaks = set()
+        self._debug_busy = False
+        self.auto_resume_count = 0
         try:
             self.sock = socket.create_connection((host, port), timeout=timeout)
         except OSError as e:
@@ -4002,12 +4023,10 @@ class GdbNx(object):
                           "3. 如果模拟器开着、端口却拒绝连接，说明它的 GDB stub 已经退出。"
                           % (host, port, e))
         self.sock.settimeout(timeout)
-        for cmd, t in (("qSupported:multiprocess+;swbreak+;hwbreak+", 4),
-                       ("?", 3)):
-            try:
-                self.command(cmd, timeout=t)
-            except NxError:
-                pass
+        try:
+            self.command("?", timeout=3)
+        except NxError:
+            pass
 
     # ---------- RSP ----------
     def _send(self, payload):
@@ -4017,6 +4036,7 @@ class GdbNx(object):
     def _fill(self):
         chunk = self.sock.recv(65536)
         if not chunk:
+            self._alive = False
             raise NxError("模拟器关闭了 GDB 连接")
         self.buf += chunk
 
@@ -4097,14 +4117,106 @@ class GdbNx(object):
                 pass
         self.running = True
 
-    # ---------- 内存 ----------
-    def _xlate(self, addr):
-        """逻辑堆地址 → alias 窗口地址（只有模拟器才需要）。
+    def _auto_resume_ok(self):
+        """只有正常跑游戏时才自动续跑；观察点/断点/调试/手动暂停都不参与。"""
+        return bool(self._alive
+                    and getattr(self, "running", True)
+                    and not getattr(self, "watch_running", False)
+                    and not getattr(self, "_watch_on", False)
+                    and not getattr(self, "_breaks", None)
+                    and not getattr(self, "_debug_busy", False))
 
-        eden 里游戏看到的堆是 0x210A800000 起（逻辑地址，内存里的指针值也是这个），
-        但 GDB/stub 能读的只有 alias 窗口（0x110A800000 起，同一块内存的镜像）。
-        UI / 搜索结果 / 指针值统一用 alias，只有用户填了逻辑地址时才在这里换一次。
+    def _start_auto_watch(self):
+        if self._resume_thread is not None and self._resume_thread.is_alive():
+            return
+        if not self._auto_resume_ok():
+            return
+        self._resume_stop.clear()
+        self._resume_thread = threading.Thread(
+            target=self._auto_watch_loop, daemon=True)
+        self._resume_thread.start()
+
+    def _stop_auto_watch(self):
+        self._resume_stop.set()
+        t = self._resume_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(1.0)
+        self._resume_thread = None
+
+    def _sync_auto_watch(self):
+        if self._auto_resume_ok():
+            self._start_auto_watch()
+        else:
+            self._stop_auto_watch()
+
+    def _auto_watch_loop(self):
+        """GDB stub 报告游戏停住（如未映射访问）时自动再 c；和 emuhost 一样。"""
+        while not self._resume_stop.is_set() and self._alive:
+            if not self._auto_resume_ok():
+                self._resume_stop.wait(0.1)
+                continue
+            pkt = ""
+            with self.lock:
+                if not self._auto_resume_ok():
+                    pkt = None
+                else:
+                    try:
+                        pkt = self._read_packet_timeout(0.2)
+                    except (OSError, NxError):
+                        pkt = ""
+            if not self._alive:
+                break
+            if pkt is None:
+                continue
+            if not pkt:
+                self._resume_stop.wait(0.02)
+                continue
+            if pkt[0] in "WX":                 # 游戏进程结束
+                self._alive = False
+                break
+            if pkt[0] not in "TS":
+                continue
+            self.auto_resume_count += 1
+            self.diag.append("自动继续运行 #%d（%s）"
+                             % (self.auto_resume_count, pkt[:40]))
+            with self.lock:
+                try:
+                    self._send("c")
+                    self.running = True
+                except OSError:
+                    self._alive = False
+                    break
+
+    # ---------- 内存 ----------
+    def _heap_direct(self):
+        """Heap 区间在 mappings 里直接映射了吗？
+
+        Lichii 的 Heap 是真实可读区间（指针值也指向这里）；eden 的 Heap 是逻辑地址，
+        mappings 里没有，真正可读的是 alias 窗口。有 Heap 映射就不要再换算到 alias。
         """
+        if self._heap_direct_cache is not None:
+            return self._heap_direct_cache
+        h0 = self.heap_addr or 0
+        h1 = self.heap_end or 0
+        if not (h0 and h1 > h0) or not self.maps:
+            return False
+        ok = False
+        for a, b, perm, _name in self.maps:
+            if perm != "Free" and "r" in perm.lower() and a < h1 and b > h0:
+                ok = True
+                break
+        self._heap_direct_cache = ok
+        return ok
+
+    def _mirror_addr(self, addr):
+        """逻辑堆 → alias 镜像地址（只有 Eden 式逻辑堆才需要）。
+
+        Lichii 的 Heap 是直接映射，而且 0x11… 的 alias 区间内容和 0x21… 的 Heap
+        不是同一份数据（实测同址大多不同）；direct 时绝不能 mirror，否则读失败
+        的地方会读到 alias 的旧数据，搜索结果就对不上了。
+        """
+        if self._heap_direct():
+            return addr
         h0 = self.heap_addr or 0
         h1 = self.heap_end or 0
         a0 = self.alias_addr or 0
@@ -4112,7 +4224,11 @@ class GdbNx(object):
             return addr - (h0 - a0)
         return addr
 
-    def read(self, addr, size, strict=False):
+    def _xlate(self, addr):
+        """主窗口地址：Heap 直接映射时用原地址（Lichii），否则换算到 alias（Eden）。"""
+        return self._mirror_addr(addr)
+
+    def _read_gdb(self, addr, size):
         out = bytearray()
         done = 0
         while done < size:
@@ -4127,16 +4243,42 @@ class GdbNx(object):
             done += n
         return bytes(out), 0
 
+    def read(self, addr, size, strict=False):
+        """先按原地址读；失败且是逻辑堆则再试 alias（eden）；返回 (data, err)。"""
+        data, err = self._read_gdb(addr, size)
+        if err:
+            alt = self._mirror_addr(addr)
+            if alt != addr:
+                d2, e2 = self._read_gdb(alt, size)
+                if not e2:
+                    return d2, 0
+        return data, err
+
     def write(self, addr, data):
-        addr = self._xlate(addr)
         data = bytes(data)
-        done = 0
-        while done < len(data):
-            part = data[done:done + self.PACKET]
-            r = self.command("M%x,%x:%s" % (addr + done, len(part), part.hex().upper()))
-            if r != "OK":
-                raise NxError("写 0x%X 失败：%r" % (addr + done, r))
-            done += len(part)
+        xs = [addr]
+        alt = self._mirror_addr(addr)
+        if alt != addr:
+            xs.append(alt)
+        last = None
+        for x in xs:
+            done = 0
+            last = None
+            try:
+                while done < len(data):
+                    part = data[done:done + self.PACKET]
+                    r = self.command("M%x,%x:%s" % (x + done, len(part),
+                                                   part.hex().upper()))
+                    if r != "OK":
+                        last = NxError("写 0x%X 失败：%r" % (x + done, r))
+                        break
+                    done += len(part)
+            except NxError as e:
+                last = e
+            if last is None:
+                return 0
+        if last is not None:
+            raise last
         return 0
 
     def read_spans(self, addrs, size, window=0x1000, progress=None):
@@ -4160,7 +4302,6 @@ class GdbNx(object):
     # ---------- 写 ----------
     def poke(self, addr, value, size):
         """和 Nx.poke 同名同义（固定宽度写）。"""
-        addr = self._xlate(addr)
         fmt = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}[size]
         self.write(addr, struct.pack(fmt, value & ((1 << (size * 8)) - 1)))
         return 0
@@ -4215,6 +4356,7 @@ class GdbNx(object):
                 self.maps.append((int(m.group(1), 16), int(m.group(2), 16) + 1,
                                   m.group(3), m.group(4).strip().split()[0]
                                   if m.group(4).strip() else "-"))
+        self._heap_direct_cache = None
         return self.maps
 
     @staticmethod
@@ -4271,34 +4413,8 @@ class GdbNx(object):
             m = re.search(r"Heap:\s*(?:0x)?([0-9A-Fa-f]+)", text)
             if m:
                 self.heap_addr = int(m.group(1), 16)
+        self._heap_direct_cache = None
         return text
-
-    def libraries(self):
-        """qXfer:libraries:read —— 有些 GDB Stub（yuzu 系）会给出模块名和基址。
-
-        eden 回的是空表（<library-list></library-list>），所以只能当锦上添花。
-        """
-        out, off = [], 0
-        for _ in range(16):
-            try:
-                r = self.command("qXfer:libraries:read::%x,%x" % (off, 0x2000))
-            except NxError:
-                break
-            if not r:
-                break
-            tag, data = r[0], r[1:]
-            out.append(data)
-            off += len(data)
-            if tag == "l":
-                break
-        mods = []
-        for m in re.finditer(r"<library\b[^>]*>", "".join(out)):
-            tag = m.group(0)
-            name = re.search(r'name="([^"]*)"', tag)
-            addr = re.search(r'addr="(0x[0-9A-Fa-f]+)"', tag)
-            if name and addr:
-                mods.append((name.group(1), int(addr.group(1), 16)))
-        return mods
 
     def mapped(self, addr, size=1):
         """addr（到 addr+size）是不是落在已枚举的可读映射里。"""
@@ -4311,23 +4427,16 @@ class GdbNx(object):
     def _pick_main(self):
         """选主模块，返回 (地址, 名字) 或 None。
 
-        顺序（和 FRLG-test 的模拟器后端一致）：
-          1. qXfer:libraries 里名字带 main 的那一条（有就直接用）
-          2. 否则取地址最低、且不小于 64 KB 的可执行段 —— rtld 只有二三十 KB，跳过它
-             就是主程序（和实机 Noexes 那条 cs[0]=rtld / cs[1]=main 的规则一致）。
-             不能取最大段：SDK / il2cpp 那个库往往比主程序大好几倍。
+        和 Breeze / emuhost 一致：可执行段按地址排序，第一个是 rtld，第二个才是
+        游戏主模块。Lichii 的 nnrtld 可能有 64 KB / 128 KB，不能再用「≥64 KB」
+        过滤（否则会把 rtld 误当成 main）。只有一个可执行段时才取第一个。
         """
-        try:
-            for name, base in self.libraries():
-                if "main" in (name or "").lower():
-                    return base, name
-        except (NxError, OSError):
-            pass
-        code = [r for r in self.mappings()
-                if r[2] != "Free" and "x" in r[2] and r[1] - r[0] >= self.MAIN_MIN]
+        code = sorted([r for r in self.mappings()
+                       if r[2] != "Free" and "x" in r[2].lower()],
+                      key=lambda r: r[0])
         if not code:
             return None
-        start, stop, _perm, name = min(code, key=lambda r: r[0])
+        start, stop, _perm, name = code[1] if len(code) > 1 else code[0]
         return start, "%s %.1f MB" % (name, (stop - start) / 1048576.0)
 
     def wait_main(self, note=None, timeout=180.0, interval=1.0):
@@ -4335,6 +4444,8 @@ class GdbNx(object):
         end = time.time() + timeout
         last = "还没看到可执行段"
         while time.time() < end:
+            if not getattr(self, "_alive", True):
+                raise NxError("模拟器关闭了 GDB 连接")
             try:
                 pick = self._pick_main()
                 if pick:
@@ -4371,7 +4482,8 @@ class GdbNx(object):
         self._fix_heap_from_regs(regs)
         diag.append("枚举到 %d 段映射，heap=0x%X-0x%X"
                     % (len(regs), self.heap_addr, self.heap_end))
-        self._ensure_running()               # 枚举完再放行（枚举过程中模拟器会挂住 CPU）
+        self._ensure_running()               # 只放行一次；之后后台监听停止包自动续跑
+        self._sync_auto_watch()
         return self.pid, regs
 
     def _fix_heap_from_regs(self, regs):
@@ -4402,6 +4514,7 @@ class GdbNx(object):
     def pause(self):
         """0x03 中断。模拟器会回一个 stop 包，必须把它吃掉（而且可能夹着上一批读的残包，
         所以要一直读到 stop 包为止），否则后面的 m/M 会整体错位。"""
+        self._stop_auto_watch()
         with self.lock:
             try:
                 self.sock.sendall(b"\x03")
@@ -4426,6 +4539,7 @@ class GdbNx(object):
 
     def resume(self):
         self._continue()
+        self._sync_auto_watch()
         return 0
 
     # ---------- 数据观察点：读写追踪这个地址（模拟器专属，实机 Noexes 没这项能力）
@@ -4489,7 +4603,8 @@ class GdbNx(object):
 
     def watch_start(self, addr, size, kind="w", max_hits=2000):
         """addr/size：要盯的字节；kind：r / w / rw；max_hits=0 表示不限次数。"""
-        self.watch_stop()
+        self._stop_auto_watch()
+        self.watch_stop(sync=False)
         self.watch_addr, self.watch_size = addr, size
         self.watch_kind, self.watch_max = kind, max_hits
         self.watch_hits, self.watch_error = [], ""
@@ -4512,8 +4627,10 @@ class GdbNx(object):
     def dbg_continue(self):
         self._send("c")
         self.running = True
+        self._sync_auto_watch()
 
     def dbg_stop(self):
+        self._stop_auto_watch()
         with self.lock:
             self.sock.sendall(b"\x03")
             self._read_packet_timeout(0.5)
@@ -4525,6 +4642,7 @@ class GdbNx(object):
         resume：装完/拆完要不要放行。None = 装就放行、拆就保持原样（原本在跑才继续）。
         这样「停在断点上按 F9 拆断点」不会再硬放行→立刻又撞同一个 brk。
         """
+        self._stop_auto_watch()
         was_running = bool(getattr(self, "running", False))
         if was_running:
             self.dbg_stop()                # 已经停着就别再发 0x03 掩一下
@@ -4540,15 +4658,23 @@ class GdbNx(object):
                     break
                 self._drain_packets(0.08)
         finally:
+            ok = r.startswith("OK")
+            if ok:
+                if on:
+                    self._breaks.add(addr)
+                else:
+                    self._breaks.discard(addr)
             want = (on or was_running) if resume is None else resume
             if want:
                 self.dbg_continue()
             else:
                 self.running = False
+                self._sync_auto_watch()
         return r.startswith("OK")
 
     def dbg_step(self, timeout=2.0):
         """单步一条指令（目标必须停着）。返回停下时的 PC，0 = 没回包。"""
+        self._stop_auto_watch()
         with self.lock:
             self._send("s")
             self.running = False
@@ -4565,6 +4691,7 @@ class GdbNx(object):
 
         对应 Breeze 的 Over（F10）：「runs a call as one step」。
         """
+        self._stop_auto_watch()
         with self.lock:
             regs = self._stop_regs()
             pc = regs.get("pc", 0)
@@ -4609,21 +4736,27 @@ class GdbNx(object):
 
     def dbg_run_to(self, addr, timeout=8.0):
         """跑到 addr：临时断点 + 继续 + 等停下。返回停下时的 PC（0 = 超时）。"""
-        self.dbg_stop()
-        self._drain_packets(0.12)
-        r = ""
-        for _ in range(3):
-            r = self._quiet_command("Z0,%x,4" % addr)
-            if r and not r.startswith("T"):
-                break
-        if not r.startswith("OK"):
-            self.dbg_continue()
-            raise NxError("模拟器不支持 Z0 断点（%r）" % r[:40])
-        self.dbg_continue()
-        pkt = self._read_packet_timeout(timeout)
-        self.dbg_stop()
-        self._quiet_command("z0,%x,4" % addr)
-        return (self._pc_of(pkt) or 0) if pkt.startswith("T") else 0
+        self._debug_busy = True
+        try:
+            self.dbg_stop()
+            self._drain_packets(0.12)
+            r = ""
+            for _ in range(3):
+                r = self._quiet_command("Z0,%x,4" % addr)
+                if r and not r.startswith("T"):
+                    break
+            if not r.startswith("OK"):
+                self.dbg_continue()
+                raise NxError("模拟器不支持 Z0 断点（%r）" % r[:40])
+            self._send("c")
+            self.running = True
+            pkt = self._read_packet_timeout(timeout)
+            self.dbg_stop()
+            self._quiet_command("z0,%x,4" % addr)
+            return (self._pc_of(pkt) or 0) if pkt.startswith("T") else 0
+        finally:
+            self._debug_busy = False
+            self._sync_auto_watch()
 
     def regs_now(self):
         """直接读寄存器（调用方负责先停下）。"""
@@ -4660,7 +4793,8 @@ class GdbNx(object):
         self.stale_watch = None
         self.stale_breaks = None
 
-    def watch_stop(self):
+    def watch_stop(self, sync=True):
+        self._stop_auto_watch()
         self._watch_stop.set()
         t = self._watch_thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
@@ -4678,6 +4812,8 @@ class GdbNx(object):
         except (OSError, NxError):
             pass
         self.running = True
+        if sync:
+            self._sync_auto_watch()
 
     @staticmethod
     def _pc_of(pkt):
@@ -4847,6 +4983,10 @@ class GdbNx(object):
                     self._send("c")
             except (OSError, NxError, AttributeError):
                 pass
+            try:
+                self._sync_auto_watch()
+            except Exception:                   # noqa: BLE001
+                pass
 
     def current_pid(self):
         return self.pid, 0
@@ -4865,6 +5005,7 @@ class GdbNx(object):
 
     def close(self):
         """关连接前把观察点收掉、告诉 stub 调试器要走了（不然游戏会停在断点上）。"""
+        self._stop_auto_watch()
         try:
             if self.sock:
                 if self._watch_on or self._watch_used:
@@ -5210,16 +5351,9 @@ class FastNx(GdbNx):
                           % (exe, pid, ctypes.get_last_error()))
         self.hproc, self.pid_host, self.proc_name = h, pid, exe
 
-    def _readable_runs(self, addr, size):
-        """[addr, addr+size) 里镜像真正能读的区间。
-
-        Lichii 的镜像是一大片稀疏映射：一个 32 MB 整块 RPM 会失败（里面有不可读页），
-        以前的搜索就把整块丢掉（目标地址就这么丢的）；按可读段分开读又只有 1 MB/s 的
-        1/30……实测按段读 1.3 GB/s。
-        """
+    def _readable_runs_at(self, addr, size, x):
         out = []
         hb = self.host_base
-        x = self._xlate(addr)            # 逻辑堆 → alias
         back = x - addr                  # 返回时减掉，调用方拿到的还是自己传进来的地址
         p = hb + x                       # 全程用宿主地址算，最后再换算回 guest
         end = p + size
@@ -5247,8 +5381,22 @@ class FastNx(GdbNx):
             p = e
         return [(a, b) for a, b in out if b > a]
 
-    def _rpm(self, addr, n):
-        addr = self._xlate(addr)                 # 逻辑堆 → alias，下面全是宿主地址
+    def _readable_runs(self, addr, size):
+        """[addr, addr+size) 里镜像真正能读的区间。
+
+        先按原地址查（Lichii 的 Heap 直接映射）；整段都没有可读页时再试 alias
+        窗口（Eden 式逻辑堆）。Lichii 的镜像是一大片稀疏映射：一个 32 MB 整块
+        RPM 会失败（里面有不可读页），所以按可读段分开读。
+        """
+        out = self._readable_runs_at(addr, size, addr)
+        if not out:
+            x = self._mirror_addr(addr)
+            if x != addr:
+                out = self._readable_runs_at(addr, size, x)
+        return out
+
+    def _rpm_at(self, addr, n):
+        """从镜像的 guest 地址 addr 读 n 字节（宿主地址 = host_base + addr）。"""
         if not self.hproc or n <= 0 or addr < 0 or addr + n > self.guest_size:
             return None
         # 每个线程一份可复用缓冲：避免每次 32 MB 重新分配 + 清零
@@ -5268,12 +5416,17 @@ class FastNx(GdbNx):
         # 读 4 字节也拷 4 MB——再次筛选 2 万个地址就是 80 GB 的拷贝。
         return ctypes.string_at(ctypes.addressof(buf), n)
 
-    def _rpm_into(self, addr, n, buf, off=0):
-        """直接读进 buf[off:off+n]，不再先 string_at 拷一份（快照 6.9 GB 就少拷 6.9 GB）。
+    def _rpm(self, addr, n):
+        """先按原地址直读；失败且是逻辑堆则试 alias（eden）。"""
+        data = self._rpm_at(addr, n)
+        if data is not None:
+            return data
+        alt = self._mirror_addr(addr)
+        if alt != addr:
+            return self._rpm_at(alt, n)
+        return None
 
-        成功返回 True；读不到 / 参数不合法返回 False，调用方自己二分。
-        """
-        addr = self._xlate(addr)
+    def _rpm_into_at(self, addr, n, buf, off=0):
         if not self.hproc or n <= 0 or addr < 0 or addr + n > self.guest_size:
             return False
         try:
@@ -5285,6 +5438,18 @@ class FastNx(GdbNx):
                                    arr, n, ctypes.byref(got))
         del arr
         return bool(ok) and got.value == n
+
+    def _rpm_into(self, addr, n, buf, off=0):
+        """直接读进 buf[off:off+n]，不再先 string_at 拷一份（快照 6.9 GB 就少拷 6.9 GB）。
+
+        成功返回 True；读不到 / 参数不合法返回 False，调用方自己二分。
+        """
+        if self._rpm_into_at(addr, n, buf, off):
+            return True
+        alt = self._mirror_addr(addr)
+        if alt != addr:
+            return self._rpm_into_at(alt, n, buf, off)
+        return False
 
     def _read_range(self, addr, n):
         """先整块 RPM；失败就二分——已提交的部分照样快读，只有真读不到的 64 KB 块才走 GDB。
@@ -5342,19 +5507,27 @@ class FastNx(GdbNx):
         data = bytes(data)
         if not self.hproc or self._in_code(addr, len(data)):
             return GdbNx.write(self, addr, data)    # 代码：必须走 GDB，否则翻译缓存不刷新
-        x = self._xlate(addr)            # 逻辑堆 → alias（宿主写只用这个）
-        off = 0
-        while off < len(data):
-            part = data[off:off + 0x400000]
-            buf = ctypes.create_string_buffer(part, len(part))
-            wrote = ctypes.c_size_t()
-            ok = k32.WriteProcessMemory(self.hproc,
-                                        ctypes.c_void_p(self.host_base + x + off),
-                                        buf, len(part), ctypes.byref(wrote))
-            if not ok or wrote.value != len(part):
-                return GdbNx.write(self, addr + off, data[off:])
-            off += len(part)
-        return 0
+        xs = [addr]
+        alt = self._mirror_addr(addr)
+        if alt != addr:
+            xs.append(alt)
+        for x in xs:                    # 先原地址直写（Lichii），失败再试 alias（Eden）
+            off = 0
+            ok_all = True
+            while off < len(data):
+                part = data[off:off + 0x400000]
+                buf = ctypes.create_string_buffer(part, len(part))
+                wrote = ctypes.c_size_t()
+                ok = k32.WriteProcessMemory(self.hproc,
+                                            ctypes.c_void_p(self.host_base + x + off),
+                                            buf, len(part), ctypes.byref(wrote))
+                if not ok or wrote.value != len(part):
+                    ok_all = False
+                    break
+                off += len(part)
+            if ok_all:
+                return 0
+        return GdbNx.write(self, addr, data)
 
     def poke(self, addr, value, size):
         fmt = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}[size]
@@ -5380,22 +5553,24 @@ class FastNx(GdbNx):
 
     def prepare(self, resume=True, note=None):
         pid, regs = GdbNx.prepare(self, resume=resume, note=note)
-        # 刚放行的游戏还在加载（着色器等），映射会一段段多出来，
-        # 这里等到连续几次数量不变再用，免得用户还得重连一次才看到全部映射
+        # 刚放行的游戏还在加载（着色器等），映射会一段段多出来；这里等到连续两次
+        # 数量不变再用，免得连接时拿到的是一份不完整快照（搜索范围缺 main / 缺 heap
+        # 就是这么来的）。每次枚举后都要放行 CPU，不然游戏停着映射也不会长。
         last, stable = -1, 0
-        end = time.time() + 12.0
+        end = time.time() + 10.0
         while time.time() < end:
             regs = self.all_regions(refresh=True)
+            self._ensure_running()
             if len(regs) == last:
                 stable += 1
-                if stable >= 3:
+                if stable >= 2:
                     break
             else:
                 stable, last = 0, len(regs)
             if note:
                 note("等待游戏加载完…（映射 %d 段）" % len(regs))
-            time.sleep(0.6)
-        self._fix_heap_from_regs(regs)          # 映射涨完了再校对一次堆头
+            time.sleep(0.8)
+        self._fix_heap_from_regs(regs)
         self._code = [(r.addr, r.end) for r in regs if r.perm & 4]
         m = self.main_addr
         nxt = [r.addr for r in regs if r.addr > m and (r.perm & 4)]
@@ -5409,7 +5584,6 @@ class FastNx(GdbNx):
             self.main_size = max(0, end - m)
         self.diag.append("直读镜像 0x%X（%s pid %d）"
                          % (self.host_base, self.proc_name, self.pid_host))
-        self._ensure_running()      # 上面又枚举了好几轮映射，最后再放行一次
         return pid, regs
 
     def close(self):
@@ -14090,36 +14264,80 @@ class App(object):
                  "附加并枚举映射…", on_error=self._attach_fail)
 
     def connect_emu(self):
-        """连模拟器：直读（默认）；读不到内存镜像才退回 GDB Stub（慢 100 倍）。"""
+        """连模拟器：像 emuhost 一样无限等待 GDB 端口 / 游戏就绪，直读优先。"""
         if self.n:
             return
-        errs = []
-        for make in (lambda: FastNx("127.0.0.1", GdbNx.GDB_PORT),
-                     lambda: GdbNx("127.0.0.1", GdbNx.GDB_PORT)):
-            try:
-                self.n = make()
-                break
-            except NxError as e:
-                errs.append(str(e))
-        if not self.n:
-            seen, uniq = set(), []          # 直读和 GDB 两条路往往报同一句话，只显一次
-            for msg in errs:
-                if msg not in seen:
-                    seen.add(msg)
-                    uniq.append(msg)
-            messagebox.showerror("模拟器", "\n\n".join(uniq))
-            return
-        kind = getattr(self.n, "kind_name", "模拟器")
-        try:                         # 上次异常退出可能把观察点 / 断点留在模拟器里
-            self.n.stale_watch = self.conf.get("watch_last")
-            self.n.stale_breaks = self.conf.get("breaks")
-        except AttributeError:
-            pass
-        self.info.config(text="%s已连接，等待游戏加载…" % (kind and "[%s] " % kind))
+        self._connect_cancel = False
+        self.info.config(text="等待模拟器开启 GDB 端口 %d…" % GdbNx.GDB_PORT)
         self._lock_conn(True)
-        self.run(lambda: self.n.prepare(resume=True,
-                                        note=lambda s: self.q.put(("status", s))),
-                 self._attached, "等待游戏加载（最长 180 秒）…",
+
+        def job():
+            while not self._connect_cancel:
+                n = None
+                errs = []
+                for make in (lambda: FastNx("127.0.0.1", GdbNx.GDB_PORT),
+                             lambda: GdbNx("127.0.0.1", GdbNx.GDB_PORT)):
+                    try:
+                        n = make()
+                        break
+                    except NxError as e:
+                        errs.append(str(e))
+                if n is None:
+                    msg = errs[0] if errs else ""
+                    if "连不上模拟器" in msg:
+                        msg = "等待模拟器开启 GDB 端口 %d…" % GdbNx.GDB_PORT
+                    else:
+                        msg = "等待模拟器…（%s）" % msg.splitlines()[0][:60]
+                    self.q.put(("status", msg))
+                    time.sleep(1.0)
+                    continue
+                try:                     # 上次异常退出可能把观察点 / 断点留在模拟器里
+                    n.stale_watch = self.conf.get("watch_last")
+                    n.stale_breaks = self.conf.get("breaks")
+                except AttributeError:
+                    pass
+                self.n = n
+                kind = getattr(n, "kind_name", "模拟器")
+                self.q.put(("status", "[%s] 已连接，等待游戏加载…" % kind))
+                try:
+                    r = n.prepare(resume=True,
+                                  note=lambda s: self.q.put(("status", s)))
+                except Exception as e:      # noqa: BLE001
+                    try:
+                        n.close()
+                    except Exception:       # noqa: BLE001
+                        pass
+                    if self.n is n:
+                        self.n = None
+                    if not self._connect_cancel:
+                        self.q.put(("status",
+                                    "等待模拟器 / 游戏加载…（%s）"
+                                    % str(e).splitlines()[0][:70]))
+                        time.sleep(1.0)
+                    continue
+                if self._connect_cancel or self.n is not n:
+                    try:
+                        n.close()
+                    except Exception:       # noqa: BLE001
+                        pass
+                    return None
+                return n, r
+            return None
+
+        def done(res):
+            if not res:
+                return
+            n, r = res
+            if self._connect_cancel:
+                try:
+                    n.close()
+                except Exception:           # noqa: BLE001
+                    pass
+                return
+            self.n = n
+            self._attached(r)
+
+        self.run(job, done, "等待模拟器开启 GDB 端口 %d…" % GdbNx.GDB_PORT,
                  on_error=self._attach_fail)
 
     def _ptr_num_arg(self, p):
@@ -14218,9 +14436,6 @@ class App(object):
             self.root.after(600, self._bid_scan)   # 模拟器扫描秒出，连上就补一次
         self._refresh_tab_state()      # Watch 页签：模拟器才能点
         self._memmap_btn_state()       # 刷新按钮：只有模拟器可点
-        if emu and getattr(self.n, "main_addr", 0):
-            # 游戏已经加载完才需要校对映射；加载中就刷会把 stub 顶住
-            self.root.after(4000, self._memmap_auto_refresh, 2)
 
     def _attach_fail(self, msg):
         self.status.config(text="× " + msg.splitlines()[0])
@@ -14233,6 +14448,7 @@ class App(object):
                              "\n".join(getattr(self.n, "diag", []) if self.n else []))
 
     def disconnect(self):
+        self._connect_cancel = True
         if self.n:
             for a in list(getattr(self, "c_breaks", ())):
                 try:
@@ -14272,6 +14488,7 @@ class App(object):
 
     def on_close(self):
         """关窗口时把 IP 和窗口位置记下来。"""
+        self._connect_cancel = True
         try:
             self.conf["ip"] = self.ip.get().strip()
             self.conf["geometry"] = self.root.geometry()
@@ -14754,22 +14971,23 @@ class App(object):
             pass
 
     def _with_pause(self, fn):
-        """实机：读内存期间先暂停游戏，读完自动恢复（读到的是同一时刻的内存）。
+        """读内存期间先暂停游戏，读完自动恢复（读到的是同一时刻的内存）。
 
-        模拟器不暂停：它的「暂停」是 GDB 中断，整段筛选要冻结几十秒，体验很差。
+        模拟器也暂停：不暂停的话整轮搜索不是一致性快照，搜索期间变化的值会被
+        抓进来，结果和当前值对不上。暂停期间 RPM 直读照常，只是游戏逻辑停住。
         """
-        if getattr(self.n, "is_emu", False):
+        if not self.n:
             return fn()
         try:
             self.n.pause()
-        except NxError:
+        except (NxError, AttributeError):
             pass
         try:
             return fn()
         finally:
             try:
                 self.n.resume()
-            except NxError:
+            except (NxError, AttributeError):
                 pass
 
     def _begin_scan(self, job, done, busy, fail):
@@ -14820,10 +15038,28 @@ class App(object):
         self._sync_page_box()
         self.status.config(text="已重置，后台那一轮已中止")
 
+    def _ensure_regions_fresh(self):
+        """模拟器：快照里 main 不在任何映射段时，搜索前先补刷一次映射。"""
+        if not self.n or not getattr(self, "_emu", False):
+            return
+        main = getattr(self.n, "main_addr", 0) or 0
+        if not main:
+            return
+        if any(r.addr <= main < r.end for r in (self.regions or ())):
+            return
+        try:
+            self.regions = self.n.all_regions(refresh=True)
+            self.refresh_scopes()
+        except (NxError, OSError):
+            pass
+        finally:
+            self._memmap_resume()
+
     def do_search(self):
         if not self.n:
             messagebox.showinfo("未连接", "先点连接")
             return
+        self._ensure_regions_fresh()
         size = TYPES[self.vtype.get()]
         cond = self.cond.get()
         if cond == C_UNKNOWN and not getattr(self.n, "is_emu", False):
@@ -14861,46 +15097,46 @@ class App(object):
 
         def job():
             self.n.last_search_note = ""
-            if cond == C_UNKNOWN:            # 未知初始值：只存快照，不比较
-                return self._snap_read(ws, size, fkind,
-                                       self._cancelled, self.progress), None, None
-            sf = getattr(self.n, "search_first", None)   # PC connect：服务端扫
-            if sf is not None:
-                # 先估一下命中量：上亿条时走带位图的那条，否则地址数组会吃十几 GB，
-                # 而且后面的「再次搜索」只能逐条比，慢很多。
-                try:
-                    segs = cut_segs(self.n, ws) or ws
-                except (NxError, OSError, AttributeError):
-                    segs = ws
-                step0 = size if align else 1
-                try:
-                    proj = _project(self.n, segs, size, step0, cond, value, value2,
-                                    fkind)
-                except (NxError, OSError):
-                    proj = 0
-                if proj > BIT_DENSE:
-                    self.n.last_search_note = "预计约 %s 个命中，已改走位图" % fmt_n(proj)
-                    h, r = search(self.n, ws, size, value, cond, value2,
-                                  align=align, progress=self.progress,
-                                  stop=self._cancelled, fkind=fkind)
-                    return h, r, None
-                hits, raw = sf(size, value, cond, value2, fkind,
-                               stop=self._cancelled, progress=self.progress,
-                               align=align, windows=ws)
-                return hits, raw, None
             try:
-                self.n.pause()
-            except NxError:
+                self.n.pause()          # 先冻结：整轮读到的是同一时刻的内存
+            except (NxError, AttributeError):
                 pass
             try:
+                if cond == C_UNKNOWN:            # 未知初始值：只存快照，不比较
+                    return self._snap_read(ws, size, fkind,
+                                           self._cancelled, self.progress), None, None
+                sf = getattr(self.n, "search_first", None)   # PC connect：服务端扫
+                if sf is not None:
+                    # 先估一下命中量：上亿条时走带位图的那条，否则地址数组会吃十几 GB，
+                    # 而且后面的「再次搜索」只能逐条比，慢很多。
+                    try:
+                        segs = cut_segs(self.n, ws) or ws
+                    except (NxError, OSError, AttributeError):
+                        segs = ws
+                    step0 = size if align else 1
+                    try:
+                        proj = _project(self.n, segs, size, step0, cond, value, value2,
+                                        fkind)
+                    except (NxError, OSError):
+                        proj = 0
+                    if proj > BIT_DENSE:
+                        self.n.last_search_note = "预计约 %s 个命中，已改走位图" % fmt_n(proj)
+                        h, r = search(self.n, ws, size, value, cond, value2,
+                                      align=align, progress=self.progress,
+                                      stop=self._cancelled, fkind=fkind)
+                        return h, r, None
+                    hits, raw = sf(size, value, cond, value2, fkind,
+                                   stop=self._cancelled, progress=self.progress,
+                                   align=align, windows=ws)
+                    return hits, raw, None
                 hits, raw = search(self.n, ws, size, value, cond, value2,
                                    align=align, progress=self.progress,
                                    stop=self._cancelled, fkind=fkind)
                 return hits, raw, None
             finally:
                 try:
-                    self.n.resume()
-                except NxError:
+                    self.n.resume()         # 结果出来了再放行游戏
+                except (NxError, AttributeError):
                     pass
 
         def done(r):
@@ -15695,19 +15931,22 @@ class App(object):
         hlo = (getattr(self.n, "heap_addr", 0) if self.n else 0) or 0
         hhi = (getattr(self.n, "heap_end", 0) if self.n else 0) or 0
         a0, a1 = self._alias_span()
-        key = (id(self.regions), len(self.regions or ()), hlo, hhi, a0, a1)
+        direct = _heap_is_direct(self.n) if self.n else False
+        key = (id(self.regions), len(self.regions or ()), hlo, hhi, a0, a1, direct)
         if getattr(self, "_hw_key", None) == key:
             return self._hw_cache
         rw = [(r.addr, r.end) for r in (self.regions or [])
               if r.readable and (r.perm & 3) == 3]
         heap = []
-        if a0 and a1:                      # 模拟器：堆就在 alias 窗口里
+        if a0 and a1 and not direct:
+            # eden：堆数据在 alias 窗口里，逻辑堆是镜像，别重复扫
             heap += [(max(x, a0), min(y, a1)) for x, y in rw if y > a0 and x < a1]
-            hlo = hhi = 0                  # 逻辑堆是同一块内存的不可读镜像，别重复扫
+            hlo = hhi = 0
         heap += [(max(a, hlo), min(b, hhi)) for a, b in rw
                  if hlo and hhi and b > hlo and a < hhi]
-        heap += [(r.addr, r.end) for r in (self.regions or [])
-                 if r.type == 0x05 and r.readable and (r.perm & 3) == 3]
+        if not heap:                 # 没拿到布局时才用映射表里的堆类型段兜底
+            heap += [(r.addr, r.end) for r in (self.regions or [])
+                     if r.type == 0x05 and r.readable and (r.perm & 3) == 3]
         if not heap:
             heap = [(r.addr, r.end) for r in (self.regions or [])
                     if r.readable and (r.perm & 3) == 3 and r.size >= (64 << 20)]

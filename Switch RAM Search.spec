@@ -15,7 +15,7 @@ from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo, StringFileInfo, StringStruct, StringTable,
     VarFileInfo, VarStruct, VSVersionInfo)
 
-APP_VER = "1.4.2"
+APP_VER = "1.4.3"
 NAME = "Switch RAM Search v%s" % APP_VER
 VER_TUPLE = tuple(int(x) for x in APP_VER.split(".")) + (0,)
 
@@ -54,7 +54,8 @@ hiddenimports = []
 # 所以这里把它的整条依赖链都显式收进来。
 for pkg in ("capstone", "keystone", "cryptography", "Crypto",
             "zstandard", "nsz", "chardet",
-            "enlighten", "blessed", "jinxed", "prefixed", "wcwidth"):
+            "enlighten", "blessed", "jinxed", "prefixed", "wcwidth",
+            "PIL"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
