@@ -2629,7 +2629,7 @@ class PtrExpr(object):
         try:
             return int(tok, 16)
         except ValueError:
-            raise ValueError("不认识的符号：%s（只支持 main / heap 和十六进制数）" % tok)
+            raise ValueError("不认识的符号：%s（只支持 main / heap / alias 和十六进制数）" % tok)
 
 
 def load_conf():
@@ -5553,23 +5553,13 @@ class FastNx(GdbNx):
 
     def prepare(self, resume=True, note=None):
         pid, regs = GdbNx.prepare(self, resume=resume, note=note)
-        # 刚放行的游戏还在加载（着色器等），映射会一段段多出来；这里等到连续两次
-        # 数量不变再用，免得连接时拿到的是一份不完整快照（搜索范围缺 main / 缺 heap
-        # 就是这么来的）。每次枚举后都要放行 CPU，不然游戏停着映射也不会长。
-        last, stable = -1, 0
-        end = time.time() + 10.0
-        while time.time() < end:
+        # 不在这里猜「加载完」：连接只等 main 出现，段表在每次搜索 / 指针 dump 前
+        # 现刷（和 emuhost 一样），加载中搜索就用当时完整的映射。
+        try:
             regs = self.all_regions(refresh=True)
             self._ensure_running()
-            if len(regs) == last:
-                stable += 1
-                if stable >= 2:
-                    break
-            else:
-                stable, last = 0, len(regs)
-            if note:
-                note("等待游戏加载完…（映射 %d 段）" % len(regs))
-            time.sleep(0.8)
+        except (NxError, OSError):
+            pass
         self._fix_heap_from_regs(regs)
         self._code = [(r.addr, r.end) for r in regs if r.perm & 4]
         m = self.main_addr
@@ -5597,7 +5587,7 @@ class FastNx(GdbNx):
 
     # ---------- 指针对（和 GDB 后端共用 scan_ptr_ranges，只是读得快）
     def dump_ptr(self, on_block=None, progress=None, stop=None):
-        regs = sorted(self.all_regions(), key=lambda r: r.addr)
+        regs = sorted(self.all_regions(refresh=True), key=lambda r: r.addr)
         mlo, mhi = self._main_span(regs)   # main 全模块（代码 + rodata/data），和 GDB 后端一致
         hlo, hhi = self._heap_span()
         mlo, mhi, hlo, hhi, total, rc, note = scan_ptr_ranges(
@@ -14400,9 +14390,9 @@ class App(object):
         self._cond_scopes(self.cond.get())
         self._ptr_num_toggle(emu)
         if emu:
-            # 模拟器也允许挑范围（Breeze 默认扫「全部可写区」，对应这里的全部可读写）
-            if self.scope.get() not in SCOPES:
-                self.scope.set(SC_ALL)
+            # 模拟器固定按 Breeze 的「全部可写」逻辑（search new 扫所有可写段），
+            # 不给选范围：下拉和起止框都禁用。
+            self.scope.set(SC_ALL)
             self.on_scope()
         self._lock_scope(self._locked)
 
@@ -14601,40 +14591,21 @@ class App(object):
 
         self.run(job, done, None if quiet else "刷新映射…", on_error=fail)
 
-    def _memmap_auto_refresh(self, left=2, stable=0):
-        """连上后校对一两次映射；游戏还在加载（没 main）就别去打扰 stub。"""
-        if not self.n or left <= 0:
-            self._memmap_resume()
-            return
-        if not getattr(self.n, "main_addr", 0):
-            self._memmap_resume()
-            return
-        before = len(self.regions or [])
-        self.memmap_refresh(quiet=True)
-
-        def tick():
-            if not self.n or left <= 1:
-                self._memmap_resume()        # 自动刷新的串收手，再放行一次
-                return
-            after = len(self.regions or [])
-            s = stable + 1 if after == before else 0
-            if s < 1:                     # 映射还在长就再刷一轮，稳定就收手
-                self.root.after(5000, lambda: self._memmap_auto_refresh(left - 1, s))
-            else:
-                self._memmap_resume()
-
-        self.root.after(600, tick)
-
     def refresh_region_table(self):
         self.meminfo.delete(*self.meminfo.get_children())
         self._region_rows = []
         mlo, mhi = self.main_range()
+        a0, a1 = self._alias_span()
         for r in sorted(self.regions, key=lambda x: x.addr):
             if not r.readable:
                 continue
             i = len(self._region_rows)
             self._region_rows.append(r)
-            typ = "Main" if (mlo and mlo <= r.addr < mhi) else type_name(r.type)
+            typ = type_name(r.type)
+            if a0 and a0 <= r.addr < a1:
+                typ = "alias"
+            elif mlo and mlo <= r.addr < mhi:
+                typ = "Main"
             self.meminfo.insert("", "end", iid=str(i),
                                 values=(typ, "0x%X" % r.addr, "0x%X" % r.end,
                                         perm_name(r.perm)))
@@ -14880,7 +14851,7 @@ class App(object):
         allowed = [SC_RANGE, SC_MAINHEAP, SC_HEAP]
         self._fix_scope_values(cond, emu)
         try:
-            if cond == C_UNKNOWN and self.scope.get() not in allowed:
+            if cond == C_UNKNOWN and self.scope.get() not in allowed and not emu:
                 self.scope.set(SC_MAINHEAP)        # 首次搜索后也要强制切
                 self.on_scope()
                 try:
@@ -14893,26 +14864,11 @@ class App(object):
             pass
 
     def scope_windows(self):
+        if getattr(self, "_emu", False) and self.n:
+            # 模拟器固定「全部可写」（Breeze 的 search new 语义）：所有可读可写段。
+            # main 的代码/只读段不扫；heap、TLS/线程栈等所有 rw 段都扫。
+            return merge_ranges(self._rw_ranges())
         sc = self.scope.get()
-        if getattr(self, "_emu", False) and self.n and sc != SC_RANGE:
-            rw = [(r.addr, r.end) for r in self.regions
-                  if r.readable and (r.perm & 3) == 3]
-            rd = [(r.addr, r.end) for r in self.regions if r.readable]
-            heap = self._heap_windows()
-            if sc == SC_HEAP:
-                return merge_ranges(heap)
-            if sc == SC_MAINHEAP:
-                wins = list(heap)
-                lo, hi = self.main_range()
-                if lo:
-                    # main 取「main_range 里真实映射到的可读段」（代码 + 数据都要）：
-                    # 不能把 main_range 整条塞进去——它会把 ≤64 KB 的空洞也框进去，
-                    # 直读这些页只能读到 0，于是冒出一堆没映射的候选；
-                    # 也不能只取可写段——那样 main 的代码/只读数据整个消失。
-                    wins.extend((max(a, lo), min(b, hi)) for a, b in rd
-                                if b > lo and a < hi)
-                return merge_ranges(wins)
-            return merge_ranges(rw)
         if sc == SC_RANGE:
             lo = int(self.lo.get().strip(), 16)
             hi = int(self.hi.get().strip(), 16)
@@ -14929,8 +14885,7 @@ class App(object):
             lo, hi = self.main_range()
             return merge_ranges(heap + ([(lo, hi)] if lo else []))
         # 全部可读写：只有同时可读可写的段
-        return merge_ranges([(r.addr, r.end) for r in self.regions
-                             if r.readable and (r.perm & 3) == 3])
+        return merge_ranges(self._rw_ranges())
 
     # ---- 扫窗口
     # ---- 搜索
@@ -14961,8 +14916,8 @@ class App(object):
             pass
 
     def _lock_scope(self, locked):
-        """首次搜索后范围也不能再改，直到重置；模拟器上则一直是灰的。"""
-        frozen = bool(locked)      # 模拟器也能选范围，只是首次搜索后会锁
+        """首次搜索后范围不能再改；模拟器上则一直是灰的（固定全部可写）。"""
+        frozen = bool(locked) or bool(getattr(self, "_emu", False))
         try:
             self.scope.config(state="disabled" if frozen else "readonly")
             self.lo.config(state="disabled" if frozen else "normal")
@@ -15039,17 +14994,14 @@ class App(object):
         self.status.config(text="已重置，后台那一轮已中止")
 
     def _ensure_regions_fresh(self):
-        """模拟器：快照里 main 不在任何映射段时，搜索前先补刷一次映射。"""
+        """模拟器：搜索前按当前映射现刷一次（emuhost 的用法，不猜「加载完」）。
+
+        加载中搜索就用当前的段表；段表长出来后再搜就是新的。
+        """
         if not self.n or not getattr(self, "_emu", False):
-            return
-        main = getattr(self.n, "main_addr", 0) or 0
-        if not main:
-            return
-        if any(r.addr <= main < r.end for r in (self.regions or ())):
             return
         try:
             self.regions = self.n.all_regions(refresh=True)
-            self.refresh_scopes()
         except (NxError, OSError):
             pass
         finally:
@@ -15145,6 +15097,17 @@ class App(object):
                 self._scan_state(False)
                 self.status.config(text="已取消：快照没建起来，再点一次「首次搜索」")
                 return
+            if isinstance(hits, array) and len(hits) > 1:
+                # 按地址升序（Breeze 的 search list 也是这个顺序）：main 的命中
+                # 不会被几万条 alias/堆结果压到后面几页。
+                order = sorted(range(len(hits)), key=hits.__getitem__)
+                ordered = array("Q", (hits[i] for i in order))
+                if len(raw) == len(hits) * size:
+                    buf = bytearray(len(raw))
+                    for j, i in enumerate(order):
+                        buf[j * size:(j + 1) * size] = raw[i * size:(i + 1) * size]
+                    raw = bytes(buf)
+                hits = ordered
             sec = time.time() - (self._prog_start or time.time())
             self._scan_sec = sec           # 用时常驻在「候选」标签里
             self._undo_set()
@@ -15910,6 +15873,11 @@ class App(object):
     def _redraw_rows(self):
         self._refresh_rows(TYPES[self.vtype.get()])
 
+    def _rw_ranges(self):
+        """所有可读可写段（Breeze 的 writable regions）。"""
+        return [(r.addr, r.end) for r in (self.regions or ())
+                if r.readable and (r.perm & 3) == 3]
+
     def _alias_span(self):
         """eden 的 alias 窗口 [起, 止)：堆数据真正映射在这里（heap 地址读不到）。"""
         a0 = (getattr(self.n, "alias_addr", 0) if self.n else 0) or 0
@@ -15935,8 +15903,7 @@ class App(object):
         key = (id(self.regions), len(self.regions or ()), hlo, hhi, a0, a1, direct)
         if getattr(self, "_hw_key", None) == key:
             return self._hw_cache
-        rw = [(r.addr, r.end) for r in (self.regions or [])
-              if r.readable and (r.perm & 3) == 3]
+        rw = self._rw_ranges()
         heap = []
         if a0 and a1 and not direct:
             # eden：堆数据在 alias 窗口里，逻辑堆是镜像，别重复扫
@@ -15987,16 +15954,22 @@ class App(object):
         """
         if not self.n or not addr:
             return None
+        a0, a1 = self._alias_span()
+        if a0 and a0 <= addr < a1:
+            return "alias+%X" % (addr - a0)
         h0, h1 = self._heap_bounds()          # 模拟器上就是 alias 窗口
         if h0 and h0 <= addr < h1:
             return "heap+%X" % (addr - h0)
         m0, m1 = self.main_range()
         if m0 and m0 <= addr < m1:
             return "main+%X" % (addr - m0)
+        for r in (self.regions or ()):      # TLS / 内核栈：没有表达式，显示类型文本
+            if r.addr <= addr < r.end and r.type in (0x0C, 0x13):
+                return MTYPE.get(r.type, "-")
         return None
 
     def _heap_expr_of(self, addr):
-        """结果表那一列：heap+… / main+… / 都不在返回 "-"。"""
+        """结果表那一列：heap+… / main+… / TLS / 都不在返回 "-"。"""
         return self._mod_expr(addr) or "-"
 
     def copy_hit_heap(self):
@@ -16014,6 +15987,9 @@ class App(object):
                 self.status.config(
                     text="0x%X 不在 main / heap 里（main 0x%X~0x%X，heap 0x%X~0x%X）"
                          % (addr, m0, m1, h0, h1))
+            return
+        if expr in ("TLS", "内核栈"):
+            self.status.config(text="%s 地址没有 heap+/main+ 表达式" % expr)
             return
         self.copy_text(expr)
         self.status.config(text="已复制 " + expr)
@@ -16306,6 +16282,9 @@ class App(object):
         if self.n:
             syms["main"] = getattr(self.n, "main_addr", 0) or 0
             syms["heap"] = heap_base_of(self.n)
+            a0 = getattr(self.n, "alias_addr", 0) or 0
+            if a0:
+                syms["alias"] = a0
         if not syms.get("main"):
             raise ValueError("还不知道 main 地址（先连接 / 点「枚举映射」）")
 
