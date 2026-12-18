@@ -31,7 +31,7 @@
 ※适用全yuzu能开启GDB的分支，Eden、Lichii、Eglantine，不支持Ryujinx相关分支；<br>
 
 ## 置顶功能
-支持表达式地址计算；``[[main+xxxxxxxx]+xx & heap+xxxxxxxx``<br>
+支持表达式地址计算；``[[main+xxxxxxxx]+xx & heap+xxxxxxxx & alias+xxxxxxxx``<br>
 支持暂停/继续游戏；<br>
 自带进制换算工具，包含10进制转16进制，单浮点双浮点；<br>
 
