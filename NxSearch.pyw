@@ -8785,6 +8785,7 @@ class App(object):
         self.watch_menu = tk.Menu(self.root, tearoff=0)
         self.watch_menu.add_command(label="跳转到内存查看", command=self.watch_jump)
         self.watch_menu.add_command(label="复制地址", command=self.watch_copy)
+        self.watch_menu.add_command(label="复制表达式", command=self.watch_copy_expr)
         self.watch_menu.add_command(label="编辑备注…", command=self.watch_edit_note)
         self.watch_menu.add_command(label="计算 heap+ 表达式（当前地址）",
                                     command=self.heap_from_watch)
@@ -11237,6 +11238,7 @@ class App(object):
         text = self.cheat_text.get("1.0", "end")
 
         def job():
+            self._ensure_regions_fresh()      # 金手指解析也用最新段表
             try:
                 return text, trace_cheat_text(text, lambda a, w: n.read(a, w),
                                               main, heap)
@@ -11865,6 +11867,7 @@ class App(object):
         self.root.after(500, tick)
 
         def job():
+            self._ensure_regions_fresh(force=True)   # 抓指针前先按当前映射刷一遍
             # 抓指针对不需要停游戏：FastNx 是 ReadProcessMemory 直读，游戏照跑；
             # 只有走 GDB 包读的后端（实机 / GDB 兜底）才需要先暂停。
             pause = bool(getattr(self.n, "pause_for_dump", True))
@@ -13627,10 +13630,23 @@ class App(object):
     def watch_copy(self):
         it = self._watch_sel()
         if not it or not it.get("addr"):
+            self.status.config(text="这一项还没解析出地址，先点「刷新」")
             return
         s = addr_plain(it["addr"])
         self.copy_text(s)
-        self.status.config(text="已复制 " + s)
+        self.status.config(text="已复制 当前地址 " + s)
+
+    def watch_copy_expr(self):
+        """复制表达式列原文（表达式列本身就是地址时，也按原文复制）。"""
+        it = self._watch_sel()
+        if not it:
+            return
+        s = (it.get("expr") or "").strip()
+        if not s:
+            self.status.config(text="这一项没有表达式")
+            return
+        self.copy_text(s)
+        self.status.config(text="已复制 表达式 " + s)
 
     def watch_del(self):
         it = self._watch_sel()
@@ -14574,6 +14590,7 @@ class App(object):
         def done(regs):
             try:
                 self.regions = regs
+                self._regions_ts = time.time()
                 self.refresh_scopes()
                 self._memmap_btn_state()
                 n_now = len(regs)
@@ -14993,15 +15010,19 @@ class App(object):
         self._sync_page_box()
         self.status.config(text="已重置，后台那一轮已中止")
 
-    def _ensure_regions_fresh(self):
-        """模拟器：搜索前按当前映射现刷一次（emuhost 的用法，不猜「加载完」）。
+    def _ensure_regions_fresh(self, force=False):
+        """模拟器：用之前按当前映射现刷一次（emuhost 的用法，不猜「加载完」）。
 
-        加载中搜索就用当前的段表；段表长出来后再搜就是新的。
+        节流 0.8 秒：连续解析表达式/监视刷新时不会每次都发 mappings 命令。
         """
         if not self.n or not getattr(self, "_emu", False):
             return
+        now = time.time()
+        if not force and now - getattr(self, "_regions_ts", 0.0) < 0.8:
+            return
         try:
             self.regions = self.n.all_regions(refresh=True)
+            self._regions_ts = now
         except (NxError, OSError):
             pass
         finally:
@@ -16278,6 +16299,7 @@ class App(object):
         self.run(lambda: self.eval_pointer(text), done, "解析 %s …" % text, on_error=fail)
 
     def eval_pointer(self, text):
+        self._ensure_regions_fresh()      # 表达式要用最新段表（无需手动刷映射）
         syms = {}
         if self.n:
             syms["main"] = getattr(self.n, "main_addr", 0) or 0
