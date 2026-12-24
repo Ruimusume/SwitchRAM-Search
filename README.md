@@ -29,6 +29,7 @@
 2.打开工具 点 连接模拟器；<br>
 3.打开模拟器加载游戏即可；<br>
 ※适用全yuzu能开启GDB的分支，Eden、Lichii、Eglantine，不支持Ryujinx相关分支；<br>
+**[部分疑难解答](https://github.com/Ruimusume/SwitchRAM-Search/wiki)**
 
 ## 置顶功能
 支持表达式地址计算；``[[main+xxxxxxxx]+xx & heap+xxxxxxxx & alias+xxxxxxxx``<br>
