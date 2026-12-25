@@ -7871,8 +7871,13 @@ class TabHost(object):
     def add(self, page, text=""):
         self.pages.append(page)
         self.texts[str(page)] = text
+        # 所有页面一开始就 place 叠在容器里，切页只 lift，不重新布局——比
+        # pack_forget/pack 切换几乎看不到闪烁。
+        page.place(in_=self.container, x=0, y=0, relwidth=1, relheight=1)
         if self.cur is None:
             self.select(page)
+        else:
+            page.lower()
 
     def bind(self, seq, fn):
         if seq == "<<NotebookTabChanged>>":
@@ -7884,9 +7889,7 @@ class TabHost(object):
         if page not in self.pages:
             return ""
         if self.cur is not page:
-            if self.cur is not None:
-                self.cur.pack_forget()
-            page.pack(fill="both", expand=True)
+            page.lift()
             self.cur = page
             if self.cb:
                 self.cb(None)
@@ -8899,7 +8902,7 @@ class App(object):
         """「计算 heap+ 表达式」窗口：两个地址都能改，结果可复制。"""
         win = tk.Toplevel(self.root)
         win.title("计算 heap+ 表达式")
-        f = ttk.Frame(win, padding=12)
+        f = ttk.Frame(win, padding=8)
         f.pack(fill="both", expand=True)
         f.columnconfigure(1, weight=1)
 
@@ -8912,23 +8915,23 @@ class App(object):
             except ValueError:
                 raise ValueError("「%s」要填十六进制数字" % name)
 
-        ttk.Label(f, text="heap 头部地址").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(f, text="heap 头部地址").grid(row=0, column=0, sticky="w", pady=2)
         e_base = ttk.Entry(f, width=22)
-        e_base.grid(row=0, column=1, sticky="we", padx=(8, 0), pady=4)
+        e_base.grid(row=0, column=1, sticky="we", padx=(8, 0), pady=2)
         hb = self.heap_first()
         if hb:
             e_base.insert(0, "%X" % hb)
 
-        ttk.Label(f, text="选中地址").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(f, text="选中地址").grid(row=1, column=0, sticky="w", pady=2)
         e_addr = ttk.Entry(f, width=22)
-        e_addr.grid(row=1, column=1, sticky="we", padx=(8, 0), pady=4)
+        e_addr.grid(row=1, column=1, sticky="we", padx=(8, 0), pady=2)
         a0 = addr or self.sel or self.cur or 0
         if a0:
             e_addr.insert(0, "%X" % a0)
 
-        ttk.Label(f, text="结果").grid(row=2, column=0, sticky="w", pady=(12, 4))
+        ttk.Label(f, text="结果").grid(row=2, column=0, sticky="w", pady=(8, 2))
         e_res = ttk.Entry(f, width=24, state="readonly")
-        e_res.grid(row=2, column=1, sticky="we", padx=(8, 0), pady=(12, 4))
+        e_res.grid(row=2, column=1, sticky="we", padx=(8, 0), pady=(8, 2))
         tip = ttk.Label(f, text="", foreground="#6b7684", wraplength=400,
                         justify="left")
         tip.grid(row=3, column=0, columnspan=2, sticky="w")
@@ -8966,7 +8969,7 @@ class App(object):
             tip.config(text="已复制 " + txt)
 
         row = ttk.Frame(f)
-        row.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        row.grid(row=4, column=0, columnspan=2, sticky="e", pady=(8, 0))
         ttk.Button(row, text="计算", width=7, command=calc).pack(side="left")
         ttk.Button(row, text="复制", width=7, command=do_copy).pack(side="left", padx=6)
         ttk.Button(row, text="关闭", width=7, command=win.destroy).pack(side="left")
@@ -8977,8 +8980,8 @@ class App(object):
         calc()
         # 按内容实际大小定窗口（fit=True：不用上次记下的旧尺寸，位置仍然记得）
         win.update_idletasks()
-        w = max(340, f.winfo_reqwidth() + 8)
-        h = max(200, f.winfo_reqheight() + 8)
+        w = max(320, f.winfo_reqwidth() + 8)
+        h = max(150, f.winfo_reqheight() + 8)
         self._dialog(win, "win_heapexpr", "%dx%d" % (w, h), fit=True)
         win.lift()
         e_addr.focus_set()
@@ -11793,6 +11796,7 @@ class App(object):
             win.update_idletasks()
             w, h = win.winfo_reqwidth(), win.winfo_reqheight()
         win.transient(root)
+        win.withdraw()          # 先藏起来：摆好位置、内容建完再显示，不先闪一个空窗
         win.geometry("%dx%d" % (w, h))
         dx, dy = saved.get("dx"), saved.get("dy")
         usable = isinstance(dx, int) and isinstance(dy, int)
@@ -11816,7 +11820,16 @@ class App(object):
                 pass
 
         put()
-        win.after(40, put)
+
+        def _show():
+            try:
+                win.deiconify()
+                win.update_idletasks()
+                put()      # 映射后补标题栏偏差，和显示同一帧，避免从右下跳到中间
+            except tk.TclError:
+                pass
+
+        win.after(0, _show)   # 调用方这一轮还会往里加控件，等它建完再显示
 
         def save():
             try:              # 用客户区坐标存，和 put() 的换算保持同一套基准
@@ -15645,7 +15658,7 @@ class App(object):
         top.title("进制换算")
         top.transient(self.root)
         top.resizable(False, False)
-        f = ttk.Frame(top, padding=12)
+        f = ttk.Frame(top, padding=8)
         f.pack(fill="both", expand=True)
 
         rows = [(None, None),
@@ -15698,14 +15711,14 @@ class App(object):
             if k is None:
                 row += 1
                 continue
-            ttk.Label(f, text=label, width=13).grid(row=row, column=0, sticky="w", pady=4)
-            ttk.Entry(f, textvariable=vs[k], width=26).grid(row=row, column=1,
-                                                            sticky="we", pady=4)
+            ttk.Label(f, text=label, width=12).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Entry(f, textvariable=vs[k], width=24).grid(row=row, column=1,
+                                                            sticky="we", pady=2)
             vs[k].trace_add("write", lambda *a, k=k: convert(k))
             row += 1
 
         bar = ttk.Frame(f)
-        bar.grid(row=row + 1, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        bar.grid(row=row + 1, column=0, columnspan=2, sticky="e", pady=(8, 0))
         ttk.Button(bar, text="关闭", width=6, command=top.destroy).pack(side="left")
 
         self._dialog(top, "win_conv")
@@ -15717,22 +15730,22 @@ class App(object):
         top.title("ASCII HEX")
         top.transient(self.root)
         top.resizable(False, False)
-        f = ttk.Frame(top, padding=12)
+        f = ttk.Frame(top, padding=8)
         f.pack(fill="both", expand=True)
 
         ttk.Label(f, text="文本").grid(row=0, column=0, sticky="nw")
-        txt = tk.Text(f, width=46, height=4, wrap="none", font=MONO)
+        txt = tk.Text(f, width=44, height=3, wrap="none", font=MONO)
         txt.grid(row=0, column=1, sticky="we", pady=2)
         ttk.Label(f, text="HEX").grid(row=1, column=0, sticky="nw")
-        hx = tk.Text(f, width=46, height=4, wrap="none", font=MONO)
+        hx = tk.Text(f, width=44, height=3, wrap="none", font=MONO)
         hx.grid(row=1, column=1, sticky="we", pady=2)
         for w in (txt, hx):
             w.bind("<Button-3>", self._ctx_popup)
-        ttk.Label(f, text="编码").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(f, text="编码").grid(row=2, column=0, sticky="w", pady=(4, 0))
         enc = ttk.Combobox(f, values=("UTF-16LE", "UTF-8", "UTF-16BE"),
                            width=12, state="readonly")
         enc.set("UTF-16LE")
-        enc.grid(row=2, column=1, sticky="w", pady=(6, 0))
+        enc.grid(row=2, column=1, sticky="w", pady=(4, 0))
 
         def codec():
             return {"UTF-16LE": "utf-16le", "UTF-8": "utf-8",
@@ -15751,7 +15764,7 @@ class App(object):
                 txt.insert("1.0", s)
 
         bar = ttk.Frame(f)
-        bar.grid(row=3, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        bar.grid(row=3, column=0, columnspan=2, sticky="e", pady=(6, 0))
         ttk.Button(bar, text="文本 → HEX", width=12,
                    command=to_hex).pack(side="left")
         ttk.Button(bar, text="HEX → 文本", width=12,
