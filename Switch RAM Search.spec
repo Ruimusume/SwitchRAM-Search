@@ -10,12 +10,13 @@
 
 产物：dist\\Switch RAM Search v<APP_VER>.exe（单文件，含 img/ 资源）
 """
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import (collect_all, collect_dynamic_libs,
+                                     collect_submodules)
 from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo, StringFileInfo, StringStruct, StringTable,
     VarFileInfo, VarStruct, VSVersionInfo)
 
-APP_VER = "1.4.3"
+APP_VER = "1.5.0"
 NAME = "Switch RAM Search v%s" % APP_VER
 VER_TUPLE = tuple(int(x) for x in APP_VER.split(".")) + (0,)
 
@@ -52,14 +53,25 @@ binaries = []
 hiddenimports = []
 # 内嵌的 ASM 更新器是运行时才 import 的，PyInstaller 静态分析看不到，
 # 所以这里把它的整条依赖链都显式收进来。
-for pkg in ("capstone", "keystone", "cryptography", "Crypto",
-            "zstandard", "nsz", "chardet",
-            "enlighten", "blessed", "jinxed", "prefixed", "wcwidth",
-            "PIL"):
+for pkg in ("capstone", "keystone", "cryptography", "zstandard", "chardet",
+            "enlighten", "blessed", "jinxed", "prefixed", "wcwidth"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
     hiddenimports += h
+
+# Pillow 只用于关于页读 PNG：只要 Image / ImageTk / PNG 插件，
+# 不再 collect_all（AVIF 等插件占 4 MB+）。
+hiddenimports += ["PIL.Image", "PIL.ImageTk", "PIL.PngImagePlugin"]
+
+# pycryptodome 只给 ASM 的 AES / Counter 用，不收集 SelfTest / PublicKey 等
+hiddenimports += collect_submodules("Crypto.Cipher")
+hiddenimports += collect_submodules("Crypto.Util")
+binaries += collect_dynamic_libs("Crypto")
+
+# nsz 只给 ASM 的 NSO/NSZ 解压用：代码模块要，GUI 图片/字体不要
+hiddenimports += collect_submodules(
+    "nsz", filter=lambda n: not n.startswith("nsz.gui"))
 
 # 内嵌工具用到的 tkinter 子模块（我们的代码本身没 import 这些）
 hiddenimports += ["tkinter.scrolledtext", "tkinter.font", "tkinter.dialog"]
@@ -77,8 +89,28 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
-pyz = PYZ(a.pure)
+# —— 再收一道：只留实际用到的二进制扩展
+# Pillow 只打开 PNG，AVIF/WebP 解码器不用（_avif 压缩后 4 MB+）；
+# pycryptodome 只给 ASM 的 AES / Counter 用，Hash/Math/PublicKey 等全不要。
+KEEP_CRYPTO = (
+    "Crypto\\Cipher\\_raw_aes", "Crypto\\Cipher\\_raw_aesni",
+    "Crypto\\Cipher\\_raw_cbc", "Crypto\\Cipher\\_raw_cfb",
+    "Crypto\\Cipher\\_raw_ctr", "Crypto\\Cipher\\_raw_ecb",
+    "Crypto\\Cipher\\_raw_ofb", "Crypto\\Cipher\\_raw_xts",
+    "Crypto\\Util\\_base64", "Crypto\\Util\\_cpuid_c",
+    "Crypto\\Util\\_strxor",
+)
 
+def _keep_binary(name):
+    if name.startswith(("PIL\\_avif", "PIL\\_webp")):
+        return False
+    if name.startswith("Crypto\\") and name.endswith(".pyd"):
+        return name.startswith(KEEP_CRYPTO)
+    return True
+
+a.binaries = [b for b in a.binaries if _keep_binary(b[0])]
+
+pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
